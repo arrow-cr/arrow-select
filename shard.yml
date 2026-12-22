@@ -1,0 +1,17 @@
+name: arrow-select
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Apache Arrow selection, take, filter, zip/if-then-else, compaction, and
+  concatenation kernels for Crystal.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT
