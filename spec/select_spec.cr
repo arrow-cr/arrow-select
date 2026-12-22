@@ -198,4 +198,286 @@ describe "Arrow Select / Take / Concat Kernels" do
       end
     end
   end
+
+  it "validates data types in concat_arrays across intervals, decimals, primitives, and nested types" do
+    with_checked_pool do |pool|
+      ym = Arrow::IntervalArray.from_year_month([1_i32, 2_i32], pool: pool)
+      mdn = Arrow::IntervalArray.from_month_day_nano([Arrow::IntervalMonthDayNano.new(1, 2, 3_i64)], pool: pool)
+      expect_raises(Arrow::TypeError) { K.concat_arrays([ym, mdn] of Arrow::ColumnArray, pool) }
+      mdn.release
+      ym.release
+
+      d1 = Arrow::Decimal128Array.from_values([100_i128], 10, 2, pool: pool)
+      d2 = Arrow::Decimal128Array.from_values([100_i128], 10, 3, pool: pool)
+      expect_raises(Arrow::TypeError) { K.concat_arrays([d1, d2] of Arrow::ColumnArray, pool) }
+      d2.release
+      d1.release
+
+      i64 = Arrow::Int64Array.from_values([1_i64], pool: pool)
+      ts = Arrow::Int64Array.from_values([1_i64], pool: pool, data_type: Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond))
+      expect_raises(Arrow::TypeError) { K.concat_arrays([i64, ts] of Arrow::ColumnArray, pool) }
+      ts.release
+      i64.release
+
+      l1 = Arrow::ListArray.from_int64_lists([[1_i64]], pool: pool)
+      l2 = Arrow::ListArray.from_utf8_lists([["a"]], pool: pool)
+      expect_raises(Arrow::TypeError) { K.concat_arrays([l1, l2] of Arrow::ColumnArray, pool) }
+      l2.release
+      l1.release
+
+      s1 = Arrow::StructArray.new(["a"], [Arrow::Int64Array.from_values([1_i64], pool: pool)] of Arrow::ColumnArray)
+      s2 = Arrow::StructArray.new(["b"], [Arrow::Int64Array.from_values([2_i64], pool: pool)] of Arrow::ColumnArray)
+      expect_raises(Arrow::TypeError) { K.concat_arrays([s1, s2] of Arrow::ColumnArray, pool) }
+      s2.release
+      s1.release
+    end
+  end
+
+  it "preserves child alignment in concat_lists and concat_maps when NULL rows have non-empty offset spans" do
+    with_checked_pool do |pool|
+      # ListArray with offsets [0, 2, 5, 7] where row 1 is NULL despite span [2..5)
+      off_buf = Arrow::AlignedBuffer.allocate(4_i64 * sizeof(Int32), pool: pool)
+      op = off_buf.as_ptr(Int32)
+      op[0] = 0_i32
+      op[1] = 2_i32
+      op[2] = 5_i32
+      op[3] = 7_i32
+      vals = Arrow::Int64Array.from_values([10_i64, 20_i64, 999_i64, 998_i64, 997_i64, 30_i64, 40_i64], pool: pool)
+      vbm = Arrow::ValidityBitmap.from_bools([true, false, true], pool: pool)
+      list1 = Arrow::ListArray.new(off_buf, vals, 3, vbm)
+      list2 = Arrow::ListArray.from_int64_lists([[50_i64]], pool: pool)
+
+      merged = K.concat_arrays([list1, list2] of Arrow::ColumnArray, pool).as(Arrow::ListArray)
+      merged.length.should eq(4)
+      merged.null?(0).should be_false
+      merged.null?(1).should be_true
+      merged.null?(2).should be_false
+      merged.null?(3).should be_false
+
+      s0 = merged.list_slice(0).as(Arrow::Int64Array)
+      s2 = merged.list_slice(2).as(Arrow::Int64Array)
+      s3 = merged.list_slice(3).as(Arrow::Int64Array)
+      s0.to_a.should eq([10_i64, 20_i64])
+      s2.to_a.should eq([30_i64, 40_i64])
+      s3.to_a.should eq([50_i64])
+      s3.release
+      s2.release
+      s0.release
+      merged.release
+
+      # Sliced list starting at the null row
+      sliced_l1 = list1.slice(1, 2)
+      merged_sliced = K.concat_arrays([sliced_l1, list2] of Arrow::ColumnArray, pool).as(Arrow::ListArray)
+      merged_sliced.length.should eq(3)
+      merged_sliced.null?(0).should be_true
+      ms1 = merged_sliced.list_slice(1).as(Arrow::Int64Array)
+      ms2 = merged_sliced.list_slice(2).as(Arrow::Int64Array)
+      ms1.to_a.should eq([30_i64, 40_i64])
+      ms2.to_a.should eq([50_i64])
+      ms2.release
+      ms1.release
+      merged_sliced.release
+      sliced_l1.release
+
+      list2.release
+      list1.release
+
+      # Same test for MapArray with NULL row having non-empty span
+      moff = Arrow::AlignedBuffer.allocate(4_i64 * sizeof(Int32), pool: pool)
+      mop = moff.as_ptr(Int32)
+      mop[0] = 0_i32
+      mop[1] = 1_i32
+      mop[2] = 3_i32
+      mop[3] = 4_i32
+      mk = Arrow::Utf8ViewArray.from_values(["k0", "dead1", "dead2", "k3"], pool: pool)
+      mv = Arrow::Int64Array.from_values([1_i64, -1_i64, -2_i64, 4_i64], pool: pool)
+      mentries = Arrow::StructArray.new(["key", "value"], [mk, mv] of Arrow::ColumnArray)
+      mvbm = Arrow::ValidityBitmap.from_bools([true, false, true], pool: pool)
+      map1 = Arrow::MapArray.new(moff, mentries, 3, mvbm)
+      mb2 = Arrow::MapArrayBuilder.new(1, pool: pool)
+      mb2.append_map(1)
+      map2 = mb2.finish(
+        Arrow::Utf8ViewArray.from_values(["k4"], pool: pool),
+        Arrow::Int64Array.from_values([5_i64], pool: pool)
+      )
+
+      m_merged = K.concat_arrays([map1, map2] of Arrow::ColumnArray, pool).as(Arrow::MapArray)
+      m_merged.length.should eq(4)
+      m_merged.null?(1).should be_true
+      m0 = m_merged.map_slice(0)
+      m2 = m_merged.map_slice(2)
+      m3 = m_merged.map_slice(3)
+      m0.child("key").as(Arrow::Utf8ViewArray).to_a.should eq(["k0"])
+      m2.child("key").as(Arrow::Utf8ViewArray).to_a.should eq(["k3"])
+      m2.child("value").as(Arrow::Int64Array).to_a.should eq([4_i64])
+      m3.child("key").as(Arrow::Utf8ViewArray).to_a.should eq(["k4"])
+      m3.release
+      m2.release
+      m0.release
+      m_merged.release
+      map2.release
+      map1.release
+    end
+  end
+
+  it "guards null view slots, compacts dead data buffers, and deduplicates shared buffers in take and concat" do
+    with_checked_pool do |pool|
+      # Corrupt/garbage buffer_index in NULL slot must never be read during concat
+      views_buf = Arrow::AlignedBuffer.allocate(2_i64 * sizeof(Arrow::StringView), pool: pool)
+      vp = views_buf.as_ptr(Arrow::StringView)
+      long_str = "this-is-a-valid-outline-string!"
+      dbuf = Arrow::AlignedBuffer.from_bytes(long_str.to_slice, pool: pool)
+      vp[0] = Arrow::StringView.make_outline(long_str.to_unsafe, long_str.bytesize, 0, 0)
+      vp[1] = Arrow::StringView.new(999, 0_u32, 999_999, 999_999) # garbage in NULL slot!
+      vbm = Arrow::ValidityBitmap.from_bools([true, false], pool: pool)
+      u_with_garbage_null = Arrow::Utf8ViewArray.new(views_buf, [dbuf], 2, vbm)
+      u_other = Arrow::Utf8ViewArray.from_values(["another-long-outline-string!!"], pool: pool)
+
+      c_views = K.concat_arrays([u_with_garbage_null, u_other] of Arrow::ColumnArray, pool).as(Arrow::Utf8ViewArray)
+      c_views.to_a.should eq([long_str, nil, "another-long-outline-string!!"])
+      c_views.release
+      u_other.release
+      u_with_garbage_null.release
+
+      # Deduplicating shared buffers when concatenating slices of the same array
+      big = Arrow::Utf8ViewArray.from_values((0...40).map { |i| "long-payload-string-number-#{i.to_s.rjust(4, '0')}" }, pool: pool)
+      sl1 = big.slice(0, 15)
+      sl2 = big.slice(15, 15)
+      c_dedup = K.concat_arrays([sl1, sl2] of Arrow::ColumnArray, pool).as(Arrow::Utf8ViewArray)
+      c_dedup.data_buffers.size.should eq(1)
+      c_dedup.length.should eq(30)
+      c_dedup[0].should eq("long-payload-string-number-0000")
+      c_dedup[29].should eq("long-payload-string-number-0029")
+      c_dedup.release
+      sl2.release
+      sl1.release
+
+      # take empty selection -> empty data_buffers
+      empty_sel = Arrow::SelectionVector.from_indices([] of UInt32, pool: pool)
+      t_empty = K.take_utf8_view(big, empty_sel, pool)
+      t_empty.length.should eq(0)
+      t_empty.data_buffers.empty?.should be_true
+      t_empty.release
+      empty_sel.release
+
+      # take single surviving row out of 40 -> compacts dead data buffer (< 50% live)
+      one_sel = Arrow::SelectionVector.from_indices([7_u32], pool: pool)
+      t_one = K.take_utf8_view(big, one_sel, pool)
+      t_one.to_a.should eq(["long-payload-string-number-0007"])
+      t_one.data_buffers.size.should eq(1)
+      t_one.data_buffers[0].byte_length.should eq("long-payload-string-number-0007".bytesize)
+      t_one.release
+      one_sel.release
+      big.release
+
+      # take only inline strings from mixed inline/outline array -> empty data_buffers
+      mixed = Arrow::Utf8ViewArray.from_values(["short", "very-long-outline-string-not-selected"], pool: pool)
+      inline_sel = Arrow::SelectionVector.from_indices([0_u32], pool: pool)
+      t_inline = K.take_utf8_view(mixed, inline_sel, pool)
+      t_inline.to_a.should eq(["short"])
+      t_inline.data_buffers.empty?.should be_true
+      t_inline.release
+      inline_sel.release
+      mixed.release
+    end
+  end
+
+  it "bounds-checks take and take_nullable indices with zero leaks" do
+    with_checked_pool do |pool|
+      arr = Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool)
+      bad_sel = Arrow::SelectionVector.from_indices([0_u32, 2_u32], pool: pool)
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.take(arr, bad_sel, pool) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.take_nullable(arr, [0, 2], pool) }
+
+      b = Arrow::BooleanArray.from_values([true, false], pool: pool)
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.take(b, bad_sel, pool) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.take_nullable(b, [5], pool) }
+
+      u = Arrow::Utf8ViewArray.from_values(["a", "b"], pool: pool)
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.take(u, bad_sel, pool) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.take_nullable(u, [3], pool) }
+
+      na = Arrow::NullColumnArray.new(2)
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.take(na, bad_sel, pool) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.take_nullable(na, [2], pool) }
+
+      na.release
+      u.release
+      b.release
+      bad_sel.release
+      arr.release
+    end
+  end
+
+  it "supports zip with NullColumnArray, rejects type mismatches, and handles multi-word primitive/boolean fast paths" do
+    with_checked_pool do |pool|
+      n = 150
+      mask_vals = Array(Bool?).new(n) do |i|
+        if i < 64
+          true
+        elsif i < 128
+          false
+        elsif i % 3 == 0
+          nil
+        else
+          i.even?
+        end
+      end
+      mask = Arrow::BooleanArray.from_nullable(mask_vals, pool: pool)
+      t_arr = Arrow::Int64Array.from_values((0_i64...n.to_i64).to_a, pool: pool)
+      f_arr = Arrow::Int64Array.from_values((1000_i64...(1000_i64 + n)).to_a, pool: pool)
+
+      # Zero-null fast path (truthy & falsy non-null, mask nullable)
+      zp = K.zip(mask, t_arr, f_arr, pool).as(Arrow::Int64Array)
+      zp.validity.should be_nil
+      n.times do |i|
+        expected = mask_vals[i] == true ? i.to_i64 : (1000_i64 + i)
+        zp[i].should eq(expected)
+      end
+      zp.release
+
+      # Word-wise zip_boolean (sliced and multi-word with nulls)
+      tb = Arrow::BooleanArray.from_nullable(Array(Bool?).new(n) { |i| i % 7 == 0 ? nil : true }, pool: pool)
+      fb = Arrow::BooleanArray.from_nullable(Array(Bool?).new(n) { |i| i % 5 == 0 ? nil : false }, pool: pool)
+      zb = K.zip(mask, tb, fb, pool).as(Arrow::BooleanArray)
+      n.times do |i|
+        expected = mask_vals[i] == true ? tb[i] : fb[i]
+        zb[i].should eq(expected)
+      end
+      zb.release
+      fb.release
+      tb.release
+
+      # {NullColumnArray, T} and {T, NullColumnArray}
+      nulls = Arrow::NullColumnArray.new(n)
+      z_nt = K.zip(mask, nulls, f_arr, pool).as(Arrow::Int64Array)
+      z_nt[0].should be_nil
+      z_nt[64].should eq(1064_i64)
+      z_nt[129].should eq(1129_i64) # mask[129] is nil -> falsy
+      z_nt.release
+
+      z_tn = K.zip(mask, t_arr, nulls, pool).as(Arrow::Int64Array)
+      z_tn[0].should eq(0_i64)
+      z_tn[64].should be_nil
+      z_tn[129].should be_nil
+      z_tn.release
+      nulls.release
+
+      # Mismatched DataTypes raise TypeError without leaks
+      ts_arr = Arrow::Int64Array.from_values((0_i64...n.to_i64).to_a, pool: pool, data_type: Arrow::DataType.timestamp(Arrow::TimeUnit::Second))
+      expect_raises(Arrow::TypeError) { K.zip(mask, t_arr, ts_arr, pool) }
+      ts_arr.release
+
+      # Word-packed take_boolean (> 130 rows)
+      sel_b = Arrow::SelectionVector.from_indices((0...n).reverse_each.map(&.to_u32).to_a, pool: pool)
+      tb_take = K.take_boolean(mask, sel_b, pool)
+      n.times { |i| tb_take[i].should eq(mask[n - 1 - i]) }
+      tb_take.release
+      sel_b.release
+
+      f_arr.release
+      t_arr.release
+      mask.release
+    end
+  end
 end
