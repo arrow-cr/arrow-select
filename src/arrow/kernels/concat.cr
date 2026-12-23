@@ -460,47 +460,26 @@ module Arrow
       end
 
       has_nulls = false
-      live_outline_bytes = 0_i64
-      # Deduplicate referenced data buffers by {allocation.object_id, byte_offset, byte_length}
+      # Step 1: Deduplicate all candidate data buffers in O(num_buffers) (no view scan!).
       dedup_map = Hash({UInt64, Int64, Int64}, Int32).new
       dedup_bufs = [] of AlignedBuffer
-      dedup_total_bytes = 0_i64
       chunk_remaps = Array(Array(Int32)).new(arrays.size)
 
       arrays.each do |raw|
         arr = raw.as(V)
-        len = arr.length
         av = arr.validity
-        chunk_has_nulls = !av.nil? && av.null_count > 0
-        has_nulls = true if chunk_has_nulls
-
+        has_nulls = true if !av.nil? && av.null_count > 0
         dbufs = arr.data_buffers
-        remap = Array(Int32).new(dbufs.size, -1)
-        if len > 0 && !dbufs.empty?
-          src_ptr = arr.views_ptr
-          len.times do |i|
-            next if av && av.null?(i)
-            v = src_ptr[i]
-            if v.length > StringView::INLINE_MAX_LEN
-              live_outline_bytes += v.length.to_i64
-              bi = v.buffer_index
-              if bi < 0 || bi >= dbufs.size
-                raise IndexOutOfBoundsError.new("StringView buffer_index #{bi} out of bounds for #{dbufs.size} data buffers")
-              end
-              if remap[bi] == -1
-                b = dbufs[bi]
-                key = {b.allocation.object_id, b.byte_offset, b.byte_length}
-                if existing = dedup_map[key]?
-                  remap[bi] = existing
-                else
-                  new_idx = dedup_bufs.size
-                  dedup_map[key] = new_idx
-                  dedup_bufs << b
-                  dedup_total_bytes += b.byte_length
-                  remap[bi] = new_idx
-                end
-              end
-            end
+        remap = Array(Int32).new(dbufs.size) do |bi|
+          b = dbufs[bi]
+          key = {b.allocation.object_id, b.byte_offset, b.byte_length}
+          if existing = dedup_map[key]?
+            existing
+          else
+            new_idx = dedup_bufs.size
+            dedup_map[key] = new_idx
+            dedup_bufs << b
+            new_idx
           end
         end
         chunk_remaps << remap
@@ -514,8 +493,8 @@ module Arrow
       begin
         vb = ValidityBitmapBuilder.new(total_len, pool: pool) if has_nulls
 
-        # Case 1: No live outline strings at all -> empty data_buffers
-        if live_outline_bytes == 0_i64
+        # Fast path: zero data buffers across all chunks -> bulk memcpy views
+        if dedup_bufs.empty?
           offset = 0
           arrays.each do |raw|
             arr = raw.as(V)
@@ -549,212 +528,175 @@ module Arrow
           return {out_views, [] of AlignedBuffer, total_len, out_valid}
         end
 
-        # Case 2: Compact live outline strings when live bytes < 50% of retained buffer bytes,
-        # OR when packing > 4 buffers and live_outline_bytes < dedup_total_bytes.
-        should_compact_live = live_outline_bytes <= Int32::MAX &&
-                              (live_outline_bytes * 2_i64 < dedup_total_bytes ||
-                               (dedup_bufs.size > 4 && live_outline_bytes < dedup_total_bytes))
-        if should_compact_live
-          packed_data = AlignedBuffer.allocate(live_outline_bytes, pool: pool, zero: false)
-          begin
-            packed_ptr = packed_data.data_ptr
-            data_pos = 0_i64
-            offset = 0
-            arrays.each do |raw|
-              arr = raw.as(V)
-              len = arr.length
-              next if len == 0
-              av = arr.validity
-              src_ptr = arr.views_ptr
-              dbufs = arr.data_buffers
-              dst_chunk = out_ptr + offset
+        # Step 2: Single pass copying views into `out_views` with buffer_index remapped,
+        # using register bitmask when nbufs <= 64 and branchless selection on mixed inline/outline views.
+        nbufs = dedup_bufs.size
+        use_mask = nbufs <= 64
+        used_mask = 0_u64
+        used = use_mask ? nil : Array(Bool).new(nbufs + 1, false)
+        used_ptr = used ? used.to_unsafe : Pointer(Bool).null
+        nbufs_u32 = nbufs.to_u32
+        live_outline_bytes = 0_i64
+        offset = 0
 
-              if av && av.null_count > 0
-                len.times do |i|
-                  if av.null?(i)
-                    dst_chunk[i] = StringView.new
-                  else
-                    v = src_ptr[i]
-                    if v.length > StringView::INLINE_MAX_LEN
-                      b = dbufs.to_unsafe[v.buffer_index]
-                      AlignedLibC.memcpy((packed_ptr + data_pos).as(Void*), (b.data_ptr + v.buffer_offset).as(Void*), v.length.to_u64)
-                      dst_chunk[i] = StringView.new(v.length, v.prefix, 0, data_pos.to_i32)
-                      data_pos += v.length.to_i64
-                    else
-                      dst_chunk[i] = v
-                    end
-                  end
-                end
-              else
-                len.times do |i|
-                  v = src_ptr[i]
-                  if v.length > StringView::INLINE_MAX_LEN
-                    b = dbufs.to_unsafe[v.buffer_index]
-                    AlignedLibC.memcpy((packed_ptr + data_pos).as(Void*), (b.data_ptr + v.buffer_offset).as(Void*), v.length.to_u64)
-                    dst_chunk[i] = StringView.new(v.length, v.prefix, 0, data_pos.to_i32)
-                    data_pos += v.length.to_i64
-                  else
-                    dst_chunk[i] = v
-                  end
-                end
-              end
+        arrays.each_with_index do |raw, ci|
+          arr = raw.as(V)
+          len = arr.length
+          next if len == 0
+          av = arr.validity
+          src_ptr = arr.views_ptr
+          src128 = arr.views.as_ptr(UInt128)
+          dst_chunk = out_ptr + offset
+          dst128 = (out_views.as_ptr(UInt128)) + offset
+          remap = chunk_remaps[ci]
+          chunk_nbufs_u32 = remap.size.to_u32
 
-              if v_builder = vb
-                if av
-                  v_builder.append_bitmap(av)
-                else
-                  v_builder.append_valid_run(len)
-                end
-              end
-              offset += len
-            end
-
-            out_valid = vb.try(&.finish)
-            return {out_views, [packed_data], total_len, out_valid}
-          rescue ex
-            packed_data.release
-            raise ex
-          end
-        end
-
-        # Case 3: Pack > 4 deduplicated buffers into one contiguous buffer (when whole-buffer size <= live bytes)
-        if dedup_bufs.size > 4 && dedup_total_bytes <= Int32::MAX
-          packed_data = AlignedBuffer.allocate(dedup_total_bytes, pool: pool, zero: false)
-          begin
-            packed_ptr = packed_data.data_ptr
-            dedup_offsets = Array(Int32).new(dedup_bufs.size)
-            data_pos = 0_i64
-            dedup_bufs.each do |b|
-              dedup_offsets << data_pos.to_i32
-              blen = b.byte_length
-              if blen > 0
-                AlignedLibC.memcpy((packed_ptr + data_pos).as(Void*), b.data_ptr.as(Void*), blen.to_u64)
-                data_pos += blen
-              end
-            end
-            do_ptr = dedup_offsets.to_unsafe
-
-            offset = 0
-            arrays.each_with_index do |raw, ci|
-              arr = raw.as(V)
-              len = arr.length
-              next if len == 0
-              av = arr.validity
-              src_ptr = arr.views_ptr
-              remap = chunk_remaps[ci]
-              remap_ptr = remap.to_unsafe
-              dst_chunk = out_ptr + offset
-
-              if av && av.null_count > 0
-                len.times do |i|
-                  if av.null?(i)
-                    dst_chunk[i] = StringView.new
-                  else
-                    v = src_ptr[i]
-                    if v.length > StringView::INLINE_MAX_LEN
-                      dst_chunk[i] = StringView.new(v.length, v.prefix, 0, v.buffer_offset + do_ptr[remap_ptr[v.buffer_index]])
-                    else
-                      dst_chunk[i] = v
-                    end
-                  end
-                end
-              elsif remap.empty?
-                AlignedLibC.memcpy(dst_chunk.as(Void*), src_ptr.as(Void*), (len.to_i64 * sizeof(StringView).to_i64).to_u64)
-              else
-                len.times do |i|
-                  v = src_ptr[i]
-                  if v.length > StringView::INLINE_MAX_LEN
-                    dst_chunk[i] = StringView.new(v.length, v.prefix, 0, v.buffer_offset + do_ptr[remap_ptr[v.buffer_index]])
-                  else
-                    dst_chunk[i] = v
-                  end
-                end
-              end
-
-              if v_builder = vb
-                if av
-                  v_builder.append_bitmap(av)
-                else
-                  v_builder.append_valid_run(len)
-                end
-              end
-              offset += len
-            end
-
-            out_valid = vb.try(&.finish)
-            return {out_views, [packed_data], total_len, out_valid}
-          rescue ex
-            packed_data.release
-            raise ex
-          end
-        end
-
-        # Case 4: Zero-copy retain of deduplicated buffers
-        all_data = Array(AlignedBuffer).new(dedup_bufs.size)
-        begin
-          dedup_bufs.each { |b| all_data << b.retain }
-
-          offset = 0
-          arrays.each_with_index do |raw, ci|
-            arr = raw.as(V)
-            len = arr.length
-            next if len == 0
-            av = arr.validity
-            src_ptr = arr.views_ptr
-            remap = chunk_remaps[ci]
+          if av && av.null_count > 0
             remap_ptr = remap.to_unsafe
-            dst_chunk = out_ptr + offset
-
-            identity = true
-            remap.each_with_index do |mapped, idx|
-              if mapped != -1 && mapped != idx
-                identity = false
+            len.times do |i|
+              if av.null?(i)
+                dst_chunk[i] = StringView.new
+              else
+                v = src_ptr[i]
+                if v.length > StringView::INLINE_MAX_LEN
+                  bi = v.buffer_index
+                  if bi.to_u32! >= chunk_nbufs_u32
+                    raise IndexOutOfBoundsError.new("StringView buffer_index #{bi} out of bounds for #{remap.size} data buffers")
+                  end
+                  mapped = remap_ptr[bi]
+                  dst_chunk[i] = StringView.new(v.length, v.prefix, mapped, v.buffer_offset)
+                  if use_mask
+                    used_mask |= (1_u64 << (mapped & 63))
+                  else
+                    used_ptr[mapped] = true
+                  end
+                  live_outline_bytes += v.length.to_i64
+                else
+                  dst128[i] = src128[i]
+                end
+              end
+            end
+          elsif remap.empty?
+            AlignedLibC.memcpy(dst_chunk.as(Void*), src_ptr.as(Void*), (len.to_i64 * sizeof(StringView).to_i64).to_u64)
+          else
+            # Detect contiguous constant shift (remap[bi] == bi + shift) for branchless remap
+            shift = remap[0]
+            contiguous = true
+            remap.each_with_index do |m, bi|
+              if m != bi + shift
+                contiguous = false
                 break
               end
             end
 
-            if av && av.null_count > 0
-              len.times do |i|
-                if av.null?(i)
-                  dst_chunk[i] = StringView.new
-                else
+            bad_bi = 0_u32
+            if contiguous && shift == 0
+              if use_mask
+                i = 0
+                while i < len
                   v = src_ptr[i]
-                  if v.length > StringView::INLINE_MAX_LEN
-                    dst_chunk[i] = StringView.new(v.length, v.prefix, remap_ptr[v.buffer_index], v.buffer_offset)
-                  else
-                    dst_chunk[i] = v
-                  end
+                  dst_chunk[i] = v
+                  is_out = v.length > StringView::INLINE_MAX_LEN
+                  bi = is_out ? v.buffer_index.to_u32! : 0_u32
+                  bad_bi |= (bi >= chunk_nbufs_u32) ? 1_u32 : 0_u32
+                  used_mask |= (is_out ? 1_u64 : 0_u64) << (bi & 63_u32)
+                  live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+                  i += 1
+                end
+              else
+                i = 0
+                while i < len
+                  v = src_ptr[i]
+                  dst_chunk[i] = v
+                  is_out = v.length > StringView::INLINE_MAX_LEN
+                  bi = is_out ? v.buffer_index.to_u32! : 0_u32
+                  in_range = bi < chunk_nbufs_u32
+                  bad_bi |= in_range ? 0_u32 : 1_u32
+                  used_ptr[(is_out && in_range) ? bi : nbufs_u32] = true
+                  live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+                  i += 1
                 end
               end
-            elsif identity || remap.empty?
-              AlignedLibC.memcpy(dst_chunk.as(Void*), src_ptr.as(Void*), (len.to_i64 * sizeof(StringView).to_i64).to_u64)
-            else
-              len.times do |i|
-                v = src_ptr[i]
-                if v.length > StringView::INLINE_MAX_LEN
-                  dst_chunk[i] = StringView.new(v.length, v.prefix, remap_ptr[v.buffer_index], v.buffer_offset)
-                else
-                  dst_chunk[i] = v
+            elsif contiguous
+              if use_mask
+                i = 0
+                while i < len
+                  v = src_ptr[i]
+                  is_out = v.length > StringView::INLINE_MAX_LEN
+                  bi = is_out ? v.buffer_index.to_u32! : 0_u32
+                  bad_bi |= (bi >= chunk_nbufs_u32) ? 1_u32 : 0_u32
+                  mapped = v.word_a &+ (is_out ? shift : 0)
+                  dst_chunk[i] = StringView.new(v.length, v.prefix, mapped, v.word_b)
+                  used_mask |= (is_out ? 1_u64 : 0_u64) << ((bi &+ shift.to_u32!) & 63_u32)
+                  live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+                  i += 1
                 end
+              else
+                i = 0
+                while i < len
+                  v = src_ptr[i]
+                  is_out = v.length > StringView::INLINE_MAX_LEN
+                  bi = is_out ? v.buffer_index.to_u32! : 0_u32
+                  in_range = bi < chunk_nbufs_u32
+                  bad_bi |= in_range ? 0_u32 : 1_u32
+                  mapped = v.word_a &+ (is_out ? shift : 0)
+                  dst_chunk[i] = StringView.new(v.length, v.prefix, mapped, v.word_b)
+                  used_ptr[(is_out && in_range) ? mapped.to_u32! : nbufs_u32] = true
+                  live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+                  i += 1
+                end
+              end
+            else
+              remap_ptr = remap.to_unsafe
+              i = 0
+              while i < len
+                v = src_ptr[i]
+                is_out = v.length > StringView::INLINE_MAX_LEN
+                bi = is_out ? v.buffer_index.to_u32! : 0_u32
+                in_range = bi < chunk_nbufs_u32
+                bad_bi |= in_range ? 0_u32 : 1_u32
+                safe_bi = (is_out && in_range) ? bi : 0_u32
+                mapped = remap_ptr[safe_bi]
+                dst_chunk[i] = StringView.new(v.length, v.prefix, is_out ? mapped : v.word_a, v.word_b)
+                if use_mask
+                  used_mask |= (is_out ? 1_u64 : 0_u64) << (mapped & 63)
+                else
+                  used_ptr[(is_out && in_range) ? mapped.to_u32! : nbufs_u32] = true
+                end
+                live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+                i += 1
               end
             end
 
-            if v_builder = vb
-              if av
-                v_builder.append_bitmap(av)
-              else
-                v_builder.append_valid_run(len)
+            if bad_bi != 0_u32
+              len.times do |j|
+                v = src_ptr[j]
+                if v.length > StringView::INLINE_MAX_LEN && v.buffer_index.to_u32! >= chunk_nbufs_u32
+                  raise IndexOutOfBoundsError.new("StringView buffer_index #{v.buffer_index} out of bounds for #{remap.size} data buffers")
+                end
               end
             end
-            offset += len
           end
 
-          out_valid = vb.try(&.finish)
-          {out_views, all_data, total_len, out_valid}
-        rescue ex
-          all_data.each(&.release)
-          raise ex
+          if v_builder = vb
+            if av
+              v_builder.append_bitmap(av)
+            else
+              v_builder.append_valid_run(len)
+            end
+          end
+          offset += len
         end
+
+        out_valid = vb.try(&.finish)
+
+        # Step 3: Retain deduplicated live buffers zero-copy (or compact/prune if dead)
+        all_data = if use_mask
+                     finalize_view_data_buffers_with_mask(out_views, out_valid, total_len, dedup_bufs, used_mask, live_outline_bytes, pool)
+                   else
+                     finalize_view_data_buffers_with_used(out_views, out_valid, total_len, dedup_bufs, used.not_nil!, live_outline_bytes, pool)
+                   end
+        {out_views, all_data, total_len, out_valid}
       rescue ex
         out_valid.try(&.release)
         vb.try(&.release)

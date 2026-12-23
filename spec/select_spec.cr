@@ -480,4 +480,58 @@ describe "Arrow Select / Take / Concat Kernels" do
       mask.release
     end
   end
+
+  it "filters multi-word primitive and Utf8View arrays across sparse, dense, all-true, all-false, and nullable masks" do
+    with_checked_pool do |pool|
+      n = 300
+      vals = Array(Int64?).new(n) { |i| i % 9 == 0 ? nil : (i.to_i64 * 7_i64 - 500_i64) }
+      i64_nn = Arrow::Int64Array.from_values(Array(Int64).new(n) { |i| i.to_i64 * 3_i64 }, pool: pool)
+      i64_null = Arrow::Int64Array.from_nullable(vals, pool: pool)
+      u_nn = Arrow::Utf8ViewArray.from_values(Array(String).new(n) { |i| i.even? ? "s#{i}" : "long-outline-payload-value-#{i}" }, pool: pool)
+      u_null = Arrow::Utf8ViewArray.from_nullable(Array(String?).new(n) { |i| i % 11 == 0 ? nil : (i.even? ? "s#{i}" : "long-outline-payload-#{i}") }, pool: pool)
+
+      # Test sparse (10%), medium (50%), dense (90%), all-true, all-false, and nullable masks
+      masks = [
+        Arrow::BooleanArray.from_values(Array(Bool).new(n) { |i| i % 10 == 0 }, pool: pool),
+        Arrow::BooleanArray.from_values(Array(Bool).new(n) { |i| i.even? }, pool: pool),
+        Arrow::BooleanArray.from_values(Array(Bool).new(n) { |i| i % 10 != 0 }, pool: pool),
+        Arrow::BooleanArray.from_values(Array(Bool).new(n, true), pool: pool),
+        Arrow::BooleanArray.from_values(Array(Bool).new(n, false), pool: pool),
+        Arrow::BooleanArray.from_nullable(Array(Bool?).new(n) { |i| i % 7 == 0 ? nil : (i % 3 != 0) }, pool: pool),
+      ]
+
+      masks.each do |m|
+        expected_idx = (0...n).select { |i| m[i] == true }
+
+        f1 = K.filter(i64_nn, m, pool).as(Arrow::Int64Array)
+        f1.to_a.should eq(expected_idx.map { |i| i64_nn[i] })
+        f1.release
+
+        f2 = K.filter(i64_null, m, pool).as(Arrow::Int64Array)
+        f2.to_a.should eq(expected_idx.map { |i| i64_null[i] })
+        f2.release
+
+        f3 = K.filter(u_nn, m, pool).as(Arrow::Utf8ViewArray)
+        f3.to_a.should eq(expected_idx.map { |i| u_nn[i] })
+        f3.release
+
+        f4 = K.filter(u_null, m, pool).as(Arrow::Utf8ViewArray)
+        f4.to_a.should eq(expected_idx.map { |i| u_null[i] })
+        f4.release
+      end
+
+      # Multi-word nullable take_primitive
+      sel = Arrow::SelectionVector.from_indices(Array(UInt32).new(200) { |i| ((i * 37) % n).to_u32 }, pool: pool)
+      taken = K.take_primitive(i64_null, sel, pool)
+      200.times { |i| taken[i].should eq(i64_null[(i * 37) % n]) }
+      taken.release
+      sel.release
+
+      masks.each(&.release)
+      u_null.release
+      u_nn.release
+      i64_null.release
+      i64_nn.release
+    end
+  end
 end

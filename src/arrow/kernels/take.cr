@@ -56,24 +56,86 @@ module Arrow
       sel_ptr = sel.indices_ptr
       out_valid : ValidityBitmap? = nil
 
-      if src_valid = array.validity
-        vb = ValidityBitmapBuilder.new(out_len, pool: pool)
+      if (src_valid = array.validity) && array.null_count > 0
+        words = ValidityBitmap.words_for_bits(out_len)
+        valid_buf : AlignedBuffer? = nil
         begin
-          out_len.times do |i|
-            idx = sel_ptr[i].to_i32
-            if src_valid.valid?(idx)
-              out_ptr[i] = src_ptr[idx]
-              vb.append(true)
-            else
-              out_ptr[i] = T.zero
-              vb.append(false)
+          valid_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+          valid_words = valid_buf.as_ptr(UInt64)
+          sv_ptr = src_valid.buffer.data_ptr
+          sv_off = src_valid.bit_offset.to_i64
+          full_words = out_len >> 6
+          rem = out_len & 63
+          all_valid_acc = UInt64::MAX
+
+          if sv_off == 0_i64
+            full_words.times do |w|
+              base = w << 6
+              nw = 0_u64
+              64.times do |bit|
+                idx = sel_ptr[base + bit].to_i32
+                vbit = ((sv_ptr[idx >> 3] >> (idx & 7)) & 1_u8).to_u64
+                out_ptr[base + bit] = src_ptr[idx]
+                nw |= (vbit << bit)
+              end
+              valid_words[w] = nw
+              all_valid_acc &= nw
+            end
+            if rem > 0
+              base = full_words << 6
+              nw = 0_u64
+              rem.times do |bit|
+                idx = sel_ptr[base + bit].to_i32
+                vbit = ((sv_ptr[idx >> 3] >> (idx & 7)) & 1_u8).to_u64
+                out_ptr[base + bit] = src_ptr[idx]
+                nw |= (vbit << bit)
+              end
+              valid_words[full_words] = nw
+              mask = (1_u64 << rem) - 1_u64
+              all_valid_acc &= (nw | ~mask)
+            end
+          else
+            full_words.times do |w|
+              base = w << 6
+              nw = 0_u64
+              64.times do |bit|
+                idx = sel_ptr[base + bit].to_i32
+                bidx = sv_off + idx.to_i64
+                vbit = ((sv_ptr[bidx >> 3] >> (bidx & 7_i64)) & 1_u8).to_u64
+                out_ptr[base + bit] = src_ptr[idx]
+                nw |= (vbit << bit)
+              end
+              valid_words[w] = nw
+              all_valid_acc &= nw
+            end
+            if rem > 0
+              base = full_words << 6
+              nw = 0_u64
+              rem.times do |bit|
+                idx = sel_ptr[base + bit].to_i32
+                bidx = sv_off + idx.to_i64
+                vbit = ((sv_ptr[bidx >> 3] >> (bidx & 7_i64)) & 1_u8).to_u64
+                out_ptr[base + bit] = src_ptr[idx]
+                nw |= (vbit << bit)
+              end
+              valid_words[full_words] = nw
+              mask = (1_u64 << rem) - 1_u64
+              all_valid_acc &= (nw | ~mask)
             end
           end
-          out_valid = vb.finish
+
+          if all_valid_acc == UInt64::MAX
+            valid_buf.release
+            valid_buf = nil
+          else
+            vb_buf = valid_buf
+            valid_buf = nil
+            out_valid = ValidityBitmap.new(vb_buf, 0, out_len)
+          end
           PrimitiveArray(T).new(out_buf, out_len, out_valid, array.data_type)
         rescue ex
           out_valid.try(&.release)
-          vb.release
+          valid_buf.try(&.release)
           out_buf.release
           raise ex
         end
@@ -229,13 +291,11 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : Utf8ViewArray
       validate_selection!(sel, array.length)
-      out_views, out_valid = take_views_buffer(array, sel, pool)
-      data_bufs : Array(AlignedBuffer)? = nil
+      out_views, out_valid, data_bufs = take_views_with_buffers(array, sel, pool)
       begin
-        data_bufs = finalize_view_data_buffers(out_views, out_valid, sel.length, array.data_buffers, pool)
         Utf8ViewArray.new(out_views, data_bufs, sel.length, out_valid)
       rescue ex
-        data_bufs.try(&.each(&.release))
+        data_bufs.each(&.release)
         out_valid.try(&.release)
         out_views.release
         raise ex
@@ -248,13 +308,11 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : BinaryViewArray
       validate_selection!(sel, array.length)
-      out_views, out_valid = take_views_buffer(array, sel, pool)
-      data_bufs : Array(AlignedBuffer)? = nil
+      out_views, out_valid, data_bufs = take_views_with_buffers(array, sel, pool)
       begin
-        data_bufs = finalize_view_data_buffers(out_views, out_valid, sel.length, array.data_buffers, pool)
         BinaryViewArray.new(out_views, data_bufs, sel.length, out_valid)
       rescue ex
-        data_bufs.try(&.each(&.release))
+        data_bufs.each(&.release)
         out_valid.try(&.release)
         out_views.release
         raise ex
@@ -463,15 +521,25 @@ module Arrow
       end
       limit = array_len.to_u32
       sel_ptr = sel.indices_ptr
+      # Tight branchless max reduction so LLVM auto-vectorizes with NEON umax.4s
+      max_idx = 0_u32
       i = 0
       while i < out_len
         idx = sel_ptr[i]
-        if idx >= limit
-          raise IndexOutOfBoundsError.new(
-            "SelectionVector index #{idx} out of bounds for array length #{array_len}"
-          )
-        end
+        max_idx = idx if idx > max_idx
         i += 1
+      end
+      if max_idx >= limit
+        j = 0
+        while j < out_len
+          idx = sel_ptr[j]
+          if idx >= limit
+            raise IndexOutOfBoundsError.new(
+              "SelectionVector index #{idx} out of bounds for array length #{array_len}"
+            )
+          end
+          j += 1
+        end
       end
     end
 
@@ -490,72 +558,404 @@ module Arrow
       end
     end
 
-    private def take_views_buffer(
+    # Single-pass gather of views + live outline byte / buffer usage tracking.
+    private def take_views_with_buffers(
       array : Utf8ViewArray | BinaryViewArray,
       sel : SelectionVector,
       pool : MemoryPool,
-    ) : {AlignedBuffer, ValidityBitmap?}
+    ) : {AlignedBuffer, ValidityBitmap?, Array(AlignedBuffer)}
       out_len = sel.length
+      src_bufs = array.data_buffers
+      nbufs = src_bufs.size
+      if out_len == 0
+        return {AlignedBuffer.allocate(0_i64, pool: pool, zero: false), nil, [] of AlignedBuffer}
+      end
+
       out_views = AlignedBuffer.allocate(out_len.to_i64 * sizeof(StringView).to_i64, pool: pool, zero: false)
       out_ptr = out_views.as_ptr(StringView)
       src_ptr = array.views_ptr
       sel_ptr = sel.indices_ptr
 
-      out_valid = if src_valid = array.validity
-                    vb = ValidityBitmapBuilder.new(out_len, pool: pool)
-                    begin
-                      out_len.times do |i|
-                        idx = sel_ptr[i].to_i32
-                        if src_valid.valid?(idx)
-                          out_ptr[i] = src_ptr[idx]
-                          vb.append(true)
-                        else
-                          out_ptr[i] = StringView.new
-                          vb.append(false)
-                        end
-                      end
-                      vb.finish
-                    rescue ex
-                      vb.release
-                      out_views.release
-                      raise ex
-                    end
-                  else
-                    out128 = out_views.as_ptr(UInt128)
-                    src128 = array.views.as_ptr(UInt128)
-                    i = 0
-                    limit = out_len - 7
-                    while i < limit
-                      i0 = sel_ptr[i]
-                      i1 = sel_ptr[i + 1]
-                      i2 = sel_ptr[i + 2]
-                      i3 = sel_ptr[i + 3]
-                      i4 = sel_ptr[i + 4]
-                      i5 = sel_ptr[i + 5]
-                      i6 = sel_ptr[i + 6]
-                      i7 = sel_ptr[i + 7]
-                      out128[i] = src128[i0]
-                      out128[i + 1] = src128[i1]
-                      out128[i + 2] = src128[i2]
-                      out128[i + 3] = src128[i3]
-                      out128[i + 4] = src128[i4]
-                      out128[i + 5] = src128[i5]
-                      out128[i + 6] = src128[i6]
-                      out128[i + 7] = src128[i7]
-                      i += 8
-                    end
-                    while i < out_len
-                      out128[i] = src128[sel_ptr[i]]
-                      i += 1
-                    end
-                    nil
+      out_valid : ValidityBitmap? = nil
+      data_bufs : Array(AlignedBuffer)? = nil
+
+      begin
+        # Fast path: non-null source views
+        if (src_valid = array.validity).nil? || array.null_count == 0
+          out128 = out_views.as_ptr(UInt128)
+          src128 = array.views.as_ptr(UInt128)
+
+          if nbufs == 0
+            # Pure inline views: pure 8-unrolled 128-bit gather, zero buffer tracking
+            i = 0
+            limit = out_len - 7
+            while i < limit
+              out128[i] = src128[sel_ptr[i]]
+              out128[i + 1] = src128[sel_ptr[i + 1]]
+              out128[i + 2] = src128[sel_ptr[i + 2]]
+              out128[i + 3] = src128[sel_ptr[i + 3]]
+              out128[i + 4] = src128[sel_ptr[i + 4]]
+              out128[i + 5] = src128[sel_ptr[i + 5]]
+              out128[i + 6] = src128[sel_ptr[i + 6]]
+              out128[i + 7] = src128[sel_ptr[i + 7]]
+              i += 8
+            end
+            while i < out_len
+              out128[i] = src128[sel_ptr[i]]
+              i += 1
+            end
+            return {out_views, nil, [] of AlignedBuffer}
+          elsif nbufs <= 64
+            used_mask = 0_u64
+            live_outline_bytes = 0_i64
+            nbufs_u32 = nbufs.to_u32
+            bad_bi = 0_u32
+            i = 0
+            limit = out_len - 3
+            while i < limit
+              v0 = src_ptr[sel_ptr[i]]
+              v1 = src_ptr[sel_ptr[i + 1]]
+              v2 = src_ptr[sel_ptr[i + 2]]
+              v3 = src_ptr[sel_ptr[i + 3]]
+              out_ptr[i] = v0
+              out_ptr[i + 1] = v1
+              out_ptr[i + 2] = v2
+              out_ptr[i + 3] = v3
+
+              o0 = v0.length > StringView::INLINE_MAX_LEN
+              o1 = v1.length > StringView::INLINE_MAX_LEN
+              o2 = v2.length > StringView::INLINE_MAX_LEN
+              o3 = v3.length > StringView::INLINE_MAX_LEN
+
+              b0 = o0 ? v0.buffer_index.to_u32! : 0_u32
+              b1 = o1 ? v1.buffer_index.to_u32! : 0_u32
+              b2 = o2 ? v2.buffer_index.to_u32! : 0_u32
+              b3 = o3 ? v3.buffer_index.to_u32! : 0_u32
+
+              bad_bi |= (b0 >= nbufs_u32 ? 1_u32 : 0_u32) | (b1 >= nbufs_u32 ? 1_u32 : 0_u32) |
+                        (b2 >= nbufs_u32 ? 1_u32 : 0_u32) | (b3 >= nbufs_u32 ? 1_u32 : 0_u32)
+
+              used_mask |= ((o0 ? 1_u64 : 0_u64) << (b0 & 63_u32)) |
+                           ((o1 ? 1_u64 : 0_u64) << (b1 & 63_u32)) |
+                           ((o2 ? 1_u64 : 0_u64) << (b2 & 63_u32)) |
+                           ((o3 ? 1_u64 : 0_u64) << (b3 & 63_u32))
+
+              live_outline_bytes += (o0 ? v0.length.to_i64 : 0_i64) + (o1 ? v1.length.to_i64 : 0_i64) +
+                                    (o2 ? v2.length.to_i64 : 0_i64) + (o3 ? v3.length.to_i64 : 0_i64)
+              i += 4
+            end
+            while i < out_len
+              v = src_ptr[sel_ptr[i]]
+              out_ptr[i] = v
+              is_out = v.length > StringView::INLINE_MAX_LEN
+              bi = is_out ? v.buffer_index.to_u32! : 0_u32
+              bad_bi |= (bi >= nbufs_u32) ? 1_u32 : 0_u32
+              used_mask |= (is_out ? 1_u64 : 0_u64) << (bi & 63_u32)
+              live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+              i += 1
+            end
+            if bad_bi != 0_u32
+              out_len.times do |j|
+                v = out_ptr[j]
+                if v.length > StringView::INLINE_MAX_LEN && v.buffer_index.to_u32! >= nbufs_u32
+                  raise IndexOutOfBoundsError.new("StringView buffer_index #{v.buffer_index} out of bounds for #{nbufs} data buffers")
+                end
+              end
+            end
+            data_bufs = finalize_view_data_buffers_with_mask(out_views, nil, out_len, src_bufs, used_mask, live_outline_bytes, pool)
+            return {out_views, nil, data_bufs}
+          else
+            used = Array(Bool).new(nbufs + 1, false)
+            used_ptr = used.to_unsafe
+            live_outline_bytes = 0_i64
+            nbufs_u32 = nbufs.to_u32
+            bad_bi = 0_u32
+            i = 0
+            while i < out_len
+              idx = sel_ptr[i]
+              v = src_ptr[idx]
+              out128[i] = src128[idx]
+              is_out = v.length > StringView::INLINE_MAX_LEN
+              bi = is_out ? v.buffer_index.to_u32! : 0_u32
+              in_range = bi < nbufs_u32
+              bad_bi |= in_range ? 0_u32 : 1_u32
+              used_ptr[(is_out && in_range) ? bi : nbufs_u32] = true
+              live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+              i += 1
+            end
+            if bad_bi != 0_u32
+              out_len.times do |j|
+                v = out_ptr[j]
+                if v.length > StringView::INLINE_MAX_LEN && v.buffer_index.to_u32! >= nbufs_u32
+                  raise IndexOutOfBoundsError.new("StringView buffer_index #{v.buffer_index} out of bounds for #{nbufs} data buffers")
+                end
+              end
+            end
+            data_bufs = finalize_view_data_buffers_with_used(out_views, nil, out_len, src_bufs, used, live_outline_bytes, pool)
+            return {out_views, nil, data_bufs}
+          end
+        end
+
+        # Nullable source views: word-wise validity packing + single-pass usage tracking
+        words = ValidityBitmap.words_for_bits(out_len)
+        valid_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+        begin
+          valid_words = valid_buf.as_ptr(UInt64)
+          sv_ptr = src_valid.buffer.data_ptr
+          sv_off = src_valid.bit_offset.to_i64
+          used = nbufs > 0 ? Array(Bool).new(nbufs, false) : nil
+          used_ptr = used ? used.to_unsafe : Pointer(Bool).null
+          nbufs_u32 = nbufs.to_u32
+          live_outline_bytes = 0_i64
+          all_valid_acc = UInt64::MAX
+          full_words = out_len >> 6
+          rem = out_len & 63
+
+          full_words.times do |w|
+            base = w << 6
+            nw = 0_u64
+            64.times do |bit|
+              idx = sel_ptr[base + bit].to_i32
+              bidx = sv_off + idx.to_i64
+              if ((sv_ptr[bidx >> 3] >> (bidx & 7_i64)) & 1_u8) != 0_u8
+                v = src_ptr[idx]
+                out_ptr[base + bit] = v
+                nw |= (1_u64 << bit)
+                if v.length > StringView::INLINE_MAX_LEN
+                  bi = v.buffer_index
+                  if bi.to_u32! >= nbufs_u32
+                    raise IndexOutOfBoundsError.new("StringView buffer_index #{bi} out of bounds for #{nbufs} data buffers")
                   end
-      {out_views, out_valid}
+                  used_ptr[bi] = true
+                  live_outline_bytes += v.length.to_i64
+                end
+              else
+                out_ptr[base + bit] = StringView.new
+              end
+            end
+            valid_words[w] = nw
+            all_valid_acc &= nw
+          end
+          if rem > 0
+            base = full_words << 6
+            nw = 0_u64
+            rem.times do |bit|
+              idx = sel_ptr[base + bit].to_i32
+              bidx = sv_off + idx.to_i64
+              if ((sv_ptr[bidx >> 3] >> (bidx & 7_i64)) & 1_u8) != 0_u8
+                v = src_ptr[idx]
+                out_ptr[base + bit] = v
+                nw |= (1_u64 << bit)
+                if v.length > StringView::INLINE_MAX_LEN
+                  bi = v.buffer_index
+                  if bi.to_u32! >= nbufs_u32
+                    raise IndexOutOfBoundsError.new("StringView buffer_index #{bi} out of bounds for #{nbufs} data buffers")
+                  end
+                  used_ptr[bi] = true
+                  live_outline_bytes += v.length.to_i64
+                end
+              else
+                out_ptr[base + bit] = StringView.new
+              end
+            end
+            valid_words[full_words] = nw
+            mask = (1_u64 << rem) - 1_u64
+            all_valid_acc &= (nw | ~mask)
+          end
+
+          if all_valid_acc == UInt64::MAX
+            valid_buf.release
+          else
+            out_valid = ValidityBitmap.new(valid_buf, 0, out_len)
+          end
+        rescue ex
+          valid_buf.release if out_valid.nil?
+          raise ex
+        end
+
+        data_bufs = if u = used
+                      finalize_view_data_buffers_with_used(out_views, out_valid, out_len, src_bufs, u, live_outline_bytes, pool)
+                    else
+                      [] of AlignedBuffer
+                    end
+        {out_views, out_valid, data_bufs}
+      rescue ex
+        data_bufs.try(&.each(&.release))
+        out_valid.try(&.release)
+        out_views.release
+        raise ex
+      end
+    end
+
+    private def finalize_view_data_buffers_with_mask(
+      out_views : AlignedBuffer,
+      out_valid : ValidityBitmap?,
+      out_len : Int32,
+      src_bufs : Array(AlignedBuffer),
+      used_mask : UInt64,
+      live_outline_bytes : Int64,
+      pool : MemoryPool,
+    ) : Array(AlignedBuffer)
+      return [] of AlignedBuffer if live_outline_bytes == 0_i64
+
+      nbufs = src_bufs.size
+      used_count = used_mask.popcount.to_i32
+      used_buf_bytes = 0_i64
+      m = used_mask
+      while m != 0_u64
+        bi = m.trailing_zeros_count.to_i32
+        used_buf_bytes += src_bufs[bi].byte_length
+        m &= m - 1_u64
+      end
+
+      if live_outline_bytes <= Int32::MAX && live_outline_bytes * 4_i64 < used_buf_bytes
+        return compact_live_outline_views(out_views, out_valid, out_len, src_bufs, live_outline_bytes, pool)
+      end
+
+      if used_count == nbufs
+        retained = Array(AlignedBuffer).new(nbufs)
+        begin
+          src_bufs.each { |b| retained << b.retain }
+          retained
+        rescue ex
+          retained.each(&.release)
+          raise ex
+        end
+      else
+        used = Array(Bool).new(nbufs) { |bi| ((used_mask >> bi) & 1_u64) != 0_u64 }
+        remap_used_view_buffers(out_views, out_valid, out_len, src_bufs, used, used_count, pool)
+      end
+    end
+
+    private def finalize_view_data_buffers_with_used(
+      out_views : AlignedBuffer,
+      out_valid : ValidityBitmap?,
+      out_len : Int32,
+      src_bufs : Array(AlignedBuffer),
+      used : Array(Bool),
+      live_outline_bytes : Int64,
+      pool : MemoryPool,
+    ) : Array(AlignedBuffer)
+      return [] of AlignedBuffer if live_outline_bytes == 0_i64
+
+      nbufs = src_bufs.size
+      used_count = 0
+      used_buf_bytes = 0_i64
+      nbufs.times do |bi|
+        if used[bi]
+          used_count += 1
+          used_buf_bytes += src_bufs[bi].byte_length
+        end
+      end
+
+      if live_outline_bytes <= Int32::MAX && live_outline_bytes * 4_i64 < used_buf_bytes
+        return compact_live_outline_views(out_views, out_valid, out_len, src_bufs, live_outline_bytes, pool)
+      end
+
+      if used_count == nbufs
+        retained = Array(AlignedBuffer).new(nbufs)
+        begin
+          src_bufs.each { |b| retained << b.retain }
+          retained
+        rescue ex
+          retained.each(&.release)
+          raise ex
+        end
+      else
+        remap_used_view_buffers(out_views, out_valid, out_len, src_bufs, used, used_count, pool)
+      end
+    end
+
+    private def compact_live_outline_views(
+      out_views : AlignedBuffer,
+      out_valid : ValidityBitmap?,
+      out_len : Int32,
+      src_bufs : Array(AlignedBuffer),
+      live_outline_bytes : Int64,
+      pool : MemoryPool,
+    ) : Array(AlignedBuffer)
+      out_ptr = out_views.as_ptr(StringView)
+      packed = AlignedBuffer.allocate(live_outline_bytes, pool: pool, zero: false)
+      begin
+        packed_ptr = packed.data_ptr
+        pos = 0_i64
+        src_bufs_ptr = src_bufs.to_unsafe
+        if out_valid
+          out_len.times do |i|
+            next if out_valid.null?(i)
+            v = out_ptr[i]
+            if v.length > StringView::INLINE_MAX_LEN
+              b = src_bufs_ptr[v.buffer_index]
+              AlignedLibC.memcpy((packed_ptr + pos).as(Void*), (b.data_ptr + v.buffer_offset).as(Void*), v.length.to_u64)
+              out_ptr[i] = StringView.new(v.length, v.prefix, 0, pos.to_i32)
+              pos += v.length.to_i64
+            end
+          end
+        else
+          out_len.times do |i|
+            v = out_ptr[i]
+            if v.length > StringView::INLINE_MAX_LEN
+              b = src_bufs_ptr[v.buffer_index]
+              AlignedLibC.memcpy((packed_ptr + pos).as(Void*), (b.data_ptr + v.buffer_offset).as(Void*), v.length.to_u64)
+              out_ptr[i] = StringView.new(v.length, v.prefix, 0, pos.to_i32)
+              pos += v.length.to_i64
+            end
+          end
+        end
+        [packed]
+      rescue ex
+        packed.release
+        raise ex
+      end
+    end
+
+    private def remap_used_view_buffers(
+      out_views : AlignedBuffer,
+      out_valid : ValidityBitmap?,
+      out_len : Int32,
+      src_bufs : Array(AlignedBuffer),
+      used : Array(Bool),
+      used_count : Int32,
+      pool : MemoryPool,
+    ) : Array(AlignedBuffer)
+      out_ptr = out_views.as_ptr(StringView)
+      nbufs = src_bufs.size
+      remap = Array(Int32).new(nbufs, -1)
+      retained = Array(AlignedBuffer).new(used_count)
+      begin
+        nbufs.times do |bi|
+          if used[bi]
+            remap[bi] = retained.size
+            retained << src_bufs[bi].retain
+          end
+        end
+        remap_ptr = remap.to_unsafe
+        if out_valid
+          out_len.times do |i|
+            next if out_valid.null?(i)
+            v = out_ptr[i]
+            if v.length > StringView::INLINE_MAX_LEN
+              out_ptr[i] = StringView.new(v.length, v.prefix, remap_ptr[v.buffer_index], v.buffer_offset)
+            end
+          end
+        else
+          out_len.times do |i|
+            v = out_ptr[i]
+            if v.length > StringView::INLINE_MAX_LEN
+              out_ptr[i] = StringView.new(v.length, v.prefix, remap_ptr[v.buffer_index], v.buffer_offset)
+            end
+          end
+        end
+        retained
+      rescue ex
+        retained.each(&.release)
+        raise ex
+      end
     end
 
     # Analyzes surviving out-of-line views in `out_views` and:
     # - Returns empty `data_buffers` when `out_len == 0` or zero outline views survived
-    # - Compacts live outline strings into a single buffer when live bytes < 50% of referenced buffer bytes
+    # - Compacts live outline strings into a single buffer when live bytes < 25% of referenced buffer bytes
     # - Otherwise retains only referenced buffers zero-copy (remapping indices if some blocks became dead)
     private def finalize_view_data_buffers(
       out_views : AlignedBuffer,
@@ -598,94 +998,7 @@ module Arrow
         end
       end
 
-      return [] of AlignedBuffer if live_outline_bytes == 0_i64
-
-      used_count = 0
-      used_buf_bytes = 0_i64
-      nbufs.times do |bi|
-        if used[bi]
-          used_count += 1
-          used_buf_bytes += src_bufs[bi].byte_length
-        end
-      end
-
-      if live_outline_bytes <= Int32::MAX && live_outline_bytes * 2_i64 < used_buf_bytes
-        packed = AlignedBuffer.allocate(live_outline_bytes, pool: pool, zero: false)
-        begin
-          packed_ptr = packed.data_ptr
-          pos = 0_i64
-          src_bufs_ptr = src_bufs.to_unsafe
-          if out_valid
-            out_len.times do |i|
-              next if out_valid.null?(i)
-              v = out_ptr[i]
-              if v.length > StringView::INLINE_MAX_LEN
-                b = src_bufs_ptr[v.buffer_index]
-                AlignedLibC.memcpy((packed_ptr + pos).as(Void*), (b.data_ptr + v.buffer_offset).as(Void*), v.length.to_u64)
-                out_ptr[i] = StringView.new(v.length, v.prefix, 0, pos.to_i32)
-                pos += v.length.to_i64
-              end
-            end
-          else
-            out_len.times do |i|
-              v = out_ptr[i]
-              if v.length > StringView::INLINE_MAX_LEN
-                b = src_bufs_ptr[v.buffer_index]
-                AlignedLibC.memcpy((packed_ptr + pos).as(Void*), (b.data_ptr + v.buffer_offset).as(Void*), v.length.to_u64)
-                out_ptr[i] = StringView.new(v.length, v.prefix, 0, pos.to_i32)
-                pos += v.length.to_i64
-              end
-            end
-          end
-          return [packed]
-        rescue ex
-          packed.release
-          raise ex
-        end
-      end
-
-      if used_count == nbufs
-        retained = Array(AlignedBuffer).new(nbufs)
-        begin
-          src_bufs.each { |b| retained << b.retain }
-          retained
-        rescue ex
-          retained.each(&.release)
-          raise ex
-        end
-      else
-        remap = Array(Int32).new(nbufs, -1)
-        retained = Array(AlignedBuffer).new(used_count)
-        begin
-          nbufs.times do |bi|
-            if used[bi]
-              remap[bi] = retained.size
-              retained << src_bufs[bi].retain
-            end
-          end
-          remap_ptr = remap.to_unsafe
-          if out_valid
-            out_len.times do |i|
-              next if out_valid.null?(i)
-              v = out_ptr[i]
-              if v.length > StringView::INLINE_MAX_LEN
-                out_ptr[i] = StringView.new(v.length, v.prefix, remap_ptr[v.buffer_index], v.buffer_offset)
-              end
-            end
-          else
-            out_len.times do |i|
-              v = out_ptr[i]
-              if v.length > StringView::INLINE_MAX_LEN
-                out_ptr[i] = StringView.new(v.length, v.prefix, remap_ptr[v.buffer_index], v.buffer_offset)
-              end
-            end
-          end
-          retained
-        rescue ex
-          retained.each(&.release)
-          raise ex
-        end
-      end
+      finalize_view_data_buffers_with_used(out_views, out_valid, out_len, src_bufs, used, live_outline_bytes, pool)
     end
 
     private def take_nullable_primitive(
@@ -1641,50 +1954,201 @@ module Arrow
       pool : MemoryPool,
     ) : {AlignedBuffer, Array(AlignedBuffer), ValidityBitmap?}
       len = mask.length
-      out_views = AlignedBuffer.allocate(len.to_i64 * sizeof(StringView).to_i64, pool: pool, zero: true)
+      if len == 0
+        return {AlignedBuffer.allocate(0_i64, pool: pool, zero: false), [] of AlignedBuffer, nil}
+      end
+
+      out_views = AlignedBuffer.allocate(len.to_i64 * sizeof(StringView).to_i64, pool: pool, zero: false)
       out_ptr = out_views.as_ptr(StringView)
       t_ptr = truthy.views_ptr
       f_ptr = falsy.views_ptr
-      f_buf_shift = truthy.data_buffers.size
-      vb : ValidityBitmapBuilder? = nil
+      t_bufs = truthy.data_buffers
+      f_bufs = falsy.data_buffers
+      f_buf_shift = t_bufs.size
+      total_nbufs = f_buf_shift + f_bufs.size
+
+      mv_bm = mask.values
+      mv_ptr = mv_bm.buffer.data_ptr
+      mv_len = mv_bm.buffer.byte_length
+      mv_off = mv_bm.bit_offset.to_i64
+      mn_bm = mask.validity
+      mn_ptr = mn_bm.try(&.buffer.data_ptr)
+      mn_len = mn_bm ? mn_bm.buffer.byte_length : 0_i64
+      mn_off = mn_bm ? mn_bm.bit_offset.to_i64 : 0_i64
+
+      t_valid = truthy.validity
+      f_valid = falsy.validity
+      full_words = len >> 6
+      rem = len & 63
+
       out_valid : ValidityBitmap? = nil
       data_bufs : Array(AlignedBuffer)? = nil
 
       begin
-        vb = ValidityBitmapBuilder.new(len, pool: pool)
-        len.times do |i|
-          if mask.valid?(i) && mask.raw_value(i)
-            if truthy.valid?(i)
-              out_ptr[i] = t_ptr[i]
-              vb.append(true)
-            else
-              vb.append(false)
-            end
-          else
-            if falsy.valid?(i)
-              v = f_ptr[i]
-              if v.length > StringView::INLINE_MAX_LEN && f_buf_shift > 0
-                out_ptr[i] = StringView.new(v.length, v.prefix, v.buffer_index + f_buf_shift, v.buffer_offset)
-              else
-                out_ptr[i] = v
+        used = total_nbufs > 0 ? Array(Bool).new(total_nbufs + 1, false) : nil
+        used_ptr = used ? used.to_unsafe : Pointer(Bool).null
+        live_outline_bytes = 0_i64
+
+        if (t_valid.nil? || truthy.null_count == 0) && (f_valid.nil? || falsy.null_count == 0)
+          # Zero-null fast path: word-wise mask + branchless view selection & buffer tracking
+          full_words.times do |w|
+            base = w << 6
+            sel_w = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, base.to_i64)
+            if total_nbufs == 0
+              t128 = truthy.views.as_ptr(UInt128)
+              f128 = falsy.views.as_ptr(UInt128)
+              out128 = out_views.as_ptr(UInt128)
+              64.times do |bit|
+                idx = base + bit
+                out128[idx] = ((sel_w >> bit) & 1_u64) != 0_u64 ? t128[idx] : f128[idx]
               end
-              vb.append(true)
             else
-              vb.append(false)
+              64.times do |bit|
+                idx = base + bit
+                take_t = ((sel_w >> bit) & 1_u64) != 0_u64
+                tv = t_ptr[idx]
+                fv = f_ptr[idx]
+                f_out = fv.length > StringView::INLINE_MAX_LEN
+                fv_adj = StringView.new(fv.length, fv.prefix, fv.word_a &+ (f_out ? f_buf_shift : 0), fv.word_b)
+                v = take_t ? tv : fv_adj
+                out_ptr[idx] = v
+                is_out = v.length > StringView::INLINE_MAX_LEN
+                live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+                used_ptr[is_out ? v.buffer_index : total_nbufs] = true
+              end
             end
           end
-        end
-        out_valid = vb.finish
+          if rem > 0
+            base = full_words << 6
+            sel_w = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, base.to_i64)
+            rem.times do |bit|
+              idx = base + bit
+              take_t = ((sel_w >> bit) & 1_u64) != 0_u64
+              tv = t_ptr[idx]
+              fv = f_ptr[idx]
+              f_out = fv.length > StringView::INLINE_MAX_LEN
+              fv_adj = StringView.new(fv.length, fv.prefix, fv.word_a &+ (f_out ? f_buf_shift : 0), fv.word_b)
+              v = take_t ? tv : fv_adj
+              out_ptr[idx] = v
+              if total_nbufs > 0
+                is_out = v.length > StringView::INLINE_MAX_LEN
+                live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+                used_ptr[is_out ? v.buffer_index : total_nbufs] = true
+              end
+            end
+          end
+        else
+          # Nullable word-wise path
+          words = ValidityBitmap.words_for_bits(len)
+          valid_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+          begin
+            valid_words = valid_buf.as_ptr(UInt64)
+            tn_ptr = t_valid.try(&.buffer.data_ptr)
+            tn_len = t_valid ? t_valid.buffer.byte_length : 0_i64
+            tn_off = t_valid ? t_valid.bit_offset.to_i64 : 0_i64
+            fn_ptr = f_valid.try(&.buffer.data_ptr)
+            fn_len = f_valid ? f_valid.buffer.byte_length : 0_i64
+            fn_off = f_valid ? f_valid.bit_offset.to_i64 : 0_i64
+            all_valid_acc = UInt64::MAX
 
-        combined_src = Array(AlignedBuffer).new(truthy.data_buffers.size + falsy.data_buffers.size)
-        truthy.data_buffers.each { |b| combined_src << b }
-        falsy.data_buffers.each { |b| combined_src << b }
-        data_bufs = finalize_view_data_buffers(out_views, out_valid, len, combined_src, pool)
+            full_words.times do |w|
+              base = w << 6
+              bit_off = base.to_i64
+              sel_w = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, bit_off)
+              tn_w = tn_ptr ? ValidityBitmap.read_word_at(tn_ptr, tn_len, tn_off + bit_off) : UInt64::MAX
+              fn_w = fn_ptr ? ValidityBitmap.read_word_at(fn_ptr, fn_len, fn_off + bit_off) : UInt64::MAX
+              ov = (sel_w & tn_w) | (~sel_w & fn_w)
+              valid_words[w] = ov
+              all_valid_acc &= ov
+
+              64.times do |bit|
+                idx = base + bit
+                if ((ov >> bit) & 1_u64) != 0_u64
+                  if ((sel_w >> bit) & 1_u64) != 0_u64
+                    v = t_ptr[idx]
+                    out_ptr[idx] = v
+                    if v.length > StringView::INLINE_MAX_LEN
+                      used_ptr[v.buffer_index] = true
+                      live_outline_bytes += v.length.to_i64
+                    end
+                  else
+                    v = f_ptr[idx]
+                    if v.length > StringView::INLINE_MAX_LEN
+                      bi = v.buffer_index + f_buf_shift
+                      out_ptr[idx] = StringView.new(v.length, v.prefix, bi, v.buffer_offset)
+                      used_ptr[bi] = true
+                      live_outline_bytes += v.length.to_i64
+                    else
+                      out_ptr[idx] = v
+                    end
+                  end
+                else
+                  out_ptr[idx] = StringView.new
+                end
+              end
+            end
+
+            if rem > 0
+              base = full_words << 6
+              bit_off = base.to_i64
+              sel_w = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, bit_off)
+              tn_w = tn_ptr ? ValidityBitmap.read_word_at(tn_ptr, tn_len, tn_off + bit_off) : UInt64::MAX
+              fn_w = fn_ptr ? ValidityBitmap.read_word_at(fn_ptr, fn_len, fn_off + bit_off) : UInt64::MAX
+              tail_mask = (1_u64 << rem) - 1_u64
+              ov = ((sel_w & tn_w) | (~sel_w & fn_w)) & tail_mask
+              valid_words[full_words] = ov
+              all_valid_acc &= (ov | ~tail_mask)
+
+              rem.times do |bit|
+                idx = base + bit
+                if ((ov >> bit) & 1_u64) != 0_u64
+                  if ((sel_w >> bit) & 1_u64) != 0_u64
+                    v = t_ptr[idx]
+                    out_ptr[idx] = v
+                    if v.length > StringView::INLINE_MAX_LEN
+                      used_ptr[v.buffer_index] = true
+                      live_outline_bytes += v.length.to_i64
+                    end
+                  else
+                    v = f_ptr[idx]
+                    if v.length > StringView::INLINE_MAX_LEN
+                      bi = v.buffer_index + f_buf_shift
+                      out_ptr[idx] = StringView.new(v.length, v.prefix, bi, v.buffer_offset)
+                      used_ptr[bi] = true
+                      live_outline_bytes += v.length.to_i64
+                    else
+                      out_ptr[idx] = v
+                    end
+                  end
+                else
+                  out_ptr[idx] = StringView.new
+                end
+              end
+            end
+
+            if all_valid_acc == UInt64::MAX
+              valid_buf.release
+            else
+              out_valid = ValidityBitmap.new(valid_buf, 0, len)
+            end
+          rescue ex
+            valid_buf.release if out_valid.nil?
+            raise ex
+          end
+        end
+
+        data_bufs = if u = used
+                      combined_src = Array(AlignedBuffer).new(total_nbufs)
+                      t_bufs.each { |b| combined_src << b }
+                      f_bufs.each { |b| combined_src << b }
+                      finalize_view_data_buffers_with_used(out_views, out_valid, len, combined_src, u, live_outline_bytes, pool)
+                    else
+                      [] of AlignedBuffer
+                    end
         {out_views, data_bufs, out_valid}
       rescue ex
         data_bufs.try(&.each(&.release))
         out_valid.try(&.release)
-        vb.try(&.release)
         out_views.release
         raise ex
       end
@@ -2033,7 +2497,8 @@ module Arrow
       end
     end
 
-    # Filters a single array by a boolean mask.
+    # Filters a single array by a boolean mask directly without allocating an
+    # intermediate `SelectionVector` for primitive and string/binary view arrays.
     def filter(
       array : ColumnArray,
       mask : BooleanArray,
@@ -2041,11 +2506,655 @@ module Arrow
     ) : ColumnArray
       raise ArgumentError.new("Filter mask length #{mask.length} != array length #{array.length}") unless array.length == mask.length
 
-      sel = SelectionVector.from_boolean_array(mask, pool)
+      case array
+      when Int8Array       then filter_primitive(array, mask, pool)
+      when Int16Array      then filter_primitive(array, mask, pool)
+      when Int32Array      then filter_primitive(array, mask, pool)
+      when Int64Array      then filter_primitive(array, mask, pool)
+      when UInt8Array      then filter_primitive(array, mask, pool)
+      when UInt16Array     then filter_primitive(array, mask, pool)
+      when UInt32Array     then filter_primitive(array, mask, pool)
+      when UInt64Array     then filter_primitive(array, mask, pool)
+      when Float32Array    then filter_primitive(array, mask, pool)
+      when Float64Array    then filter_primitive(array, mask, pool)
+      when Utf8ViewArray   then filter_utf8_view(array, mask, pool)
+      when BinaryViewArray then filter_binary_view(array, mask, pool)
+      else
+        sel = SelectionVector.from_boolean_array(mask, pool)
+        begin
+          take(array, sel, pool)
+        ensure
+          sel.release
+        end
+      end
+    end
+
+    private def count_filter_mask(mask : BooleanArray) : Int32
+      len = mask.length
+      return 0 if len == 0
+      mn = mask.validity
+      return mask.values.valid_count if mn.nil? || mask.null_count == 0
+
+      full_words = len >> 6
+      rem = len & 63
+      mv_bm = mask.values
+      mv_buf = mv_bm.buffer
+      mn_buf = mn.buffer
+      total = 0
+
+      if mv_bm.bit_offset == 0 && mn.bit_offset == 0 &&
+         mv_buf.byte_length >= full_words.to_i64 * 8_i64 &&
+         mn_buf.byte_length >= full_words.to_i64 * 8_i64 &&
+         (mv_buf.data_ptr.address & 7_u64) == 0_u64 &&
+         (mn_buf.data_ptr.address & 7_u64) == 0_u64
+        mv_w = mv_buf.as_ptr(UInt64)
+        mn_w = mn_buf.as_ptr(UInt64)
+        full_words.times { |w| total += (mv_w[w] & mn_w[w]).popcount.to_i32 }
+        if rem > 0
+          bit_pos = full_words.to_i64 << 6
+          w = ValidityBitmap.read_word_at(mv_buf.data_ptr, mv_buf.byte_length, bit_pos) &
+              ValidityBitmap.read_word_at(mn_buf.data_ptr, mn_buf.byte_length, bit_pos) &
+              ((1_u64 << rem) - 1_u64)
+          total += w.popcount.to_i32
+        end
+      else
+        mv_ptr = mv_buf.data_ptr
+        mv_len = mv_buf.byte_length
+        mv_off = mv_bm.bit_offset.to_i64
+        mn_ptr = mn_buf.data_ptr
+        mn_len = mn_buf.byte_length
+        mn_off = mn.bit_offset.to_i64
+        full_words.times do |w|
+          bit_off = w.to_i64 << 6
+          total += (ValidityBitmap.read_word_at(mv_ptr, mv_len, mv_off + bit_off) &
+                    ValidityBitmap.read_word_at(mn_ptr, mn_len, mn_off + bit_off)).popcount.to_i32
+        end
+        if rem > 0
+          bit_off = full_words.to_i64 << 6
+          w = ValidityBitmap.read_word_at(mv_ptr, mv_len, mv_off + bit_off) &
+              ValidityBitmap.read_word_at(mn_ptr, mn_len, mn_off + bit_off) &
+              ((1_u64 << rem) - 1_u64)
+          total += w.popcount.to_i32
+        end
+      end
+      total
+    end
+
+    @[AlwaysInline]
+    private def filter_word_branchless(
+      out_ptr : Pointer(T),
+      src_ptr : Pointer(T),
+      base : Int32,
+      out_i : Int32,
+      word : UInt64,
+    ) : Int32 forall T
+      # Split 64-bit word into four 16-bit chunks with precomputed output offsets
+      # so Apple Silicon's OOO engine executes all 4 store streams in parallel.
+      w0 = word & 0xFFFF_u64
+      w1 = (word >> 16) & 0xFFFF_u64
+      w2 = (word >> 32) & 0xFFFF_u64
+      w3 = word >> 48
+      c0 = w0.popcount.to_i32
+      c1 = w1.popcount.to_i32
+      c2 = w2.popcount.to_i32
+      c3 = w3.popcount.to_i32
+
+      p0 = out_ptr + out_i
+      p1 = p0 + c0
+      p2 = p1 + c1
+      p3 = p2 + c2
+      s0 = src_ptr + base
+      s1 = s0 + 16
+      s2 = s0 + 32
+      s3 = s0 + 48
+
+      i0 = 0
+      16.times do |k|
+        p0[i0] = s0[k]
+        i0 += ((w0 >> k) & 1_u64).to_i32
+      end
+      i1 = 0
+      16.times do |k|
+        p1[i1] = s1[k]
+        i1 += ((w1 >> k) & 1_u64).to_i32
+      end
+      i2 = 0
+      16.times do |k|
+        p2[i2] = s2[k]
+        i2 += ((w2 >> k) & 1_u64).to_i32
+      end
+      i3 = 0
+      16.times do |k|
+        p3[i3] = s3[k]
+        i3 += ((w3 >> k) & 1_u64).to_i32
+      end
+
+      out_i + c0 + c1 + c2 + c3
+    end
+
+    private def filter_primitive(
+      array : PrimitiveArray(T),
+      mask : BooleanArray,
+      pool : MemoryPool,
+    ) : PrimitiveArray(T) forall T
+      len = array.length
+      out_len = count_filter_mask(mask)
+      if out_len == 0
+        return PrimitiveArray(T).new(AlignedBuffer.allocate(0_i64, pool: pool, zero: false), 0, nil, array.data_type)
+      end
+      return array.retain if out_len == len
+
+      out_buf = AlignedBuffer.allocate(out_len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
+      out_ptr = out_buf.as_ptr(T)
+      src_ptr = array.values_ptr
+      full_words = len >> 6
+      rem = len & 63
+
+      mv_bm = mask.values
+      mv_buf = mv_bm.buffer
+      mn_bm = mask.validity
+      mn_buf = mn_bm.try(&.buffer)
+      aligned_mask = mv_bm.bit_offset == 0 && (mn_bm.nil? || mn_bm.bit_offset == 0) &&
+                     mv_buf.byte_length >= full_words.to_i64 * 8_i64 &&
+                     (mn_buf.nil? || mn_buf.byte_length >= full_words.to_i64 * 8_i64) &&
+                     (mv_buf.data_ptr.address & 7_u64) == 0_u64 &&
+                     (mn_buf.nil? || (mn_buf.data_ptr.address & 7_u64) == 0_u64)
+
+      if (src_valid = array.validity).nil? || array.null_count == 0
+        begin
+          out_i = 0
+          use_branchless = out_len.to_i64 * 4_i64 >= len.to_i64
+          safe_branchless_limit = out_len - 64
+
+          if aligned_mask
+            mv_w = mv_buf.as_ptr(UInt64)
+            mn_w = mn_buf.try(&.as_ptr(UInt64))
+            if use_branchless
+              full_words.times do |w|
+                word = mn_w ? (mv_w[w] & mn_w[w]) : mv_w[w]
+                next if word == 0_u64
+                base = w << 6
+                if word == UInt64::MAX
+                  AlignedLibC.memcpy((out_ptr + out_i).as(Void*), (src_ptr + base).as(Void*), (64_i64 * sizeof(T).to_i64).to_u64)
+                  out_i += 64
+                elsif out_i < safe_branchless_limit
+                  out_i = filter_word_branchless(out_ptr, src_ptr, base, out_i, word)
+                else
+                  while word != 0_u64
+                    tz = word.trailing_zeros_count
+                    out_ptr[out_i] = src_ptr[base + tz]
+                    out_i += 1
+                    word &= word - 1_u64
+                  end
+                end
+              end
+            else
+              full_words.times do |w|
+                word = mn_w ? (mv_w[w] & mn_w[w]) : mv_w[w]
+                next if word == 0_u64
+                base = w << 6
+                if word == UInt64::MAX
+                  AlignedLibC.memcpy((out_ptr + out_i).as(Void*), (src_ptr + base).as(Void*), (64_i64 * sizeof(T).to_i64).to_u64)
+                  out_i += 64
+                else
+                  while word != 0_u64
+                    tz = word.trailing_zeros_count
+                    out_ptr[out_i] = src_ptr[base + tz]
+                    out_i += 1
+                    word &= word - 1_u64
+                  end
+                end
+              end
+            end
+            if rem > 0
+              base = full_words << 6
+              word = mask_select_word(mv_buf.data_ptr, mv_buf.byte_length, 0_i64, mn_buf.try(&.data_ptr), mn_buf ? mn_buf.byte_length : 0_i64, 0_i64, base.to_i64) &
+                     ((1_u64 << rem) - 1_u64)
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out_ptr[out_i] = src_ptr[base + tz]
+                out_i += 1
+                word &= word - 1_u64
+              end
+            end
+          else
+            mv_ptr = mv_buf.data_ptr
+            mv_len = mv_buf.byte_length
+            mv_off = mv_bm.bit_offset.to_i64
+            mn_ptr = mn_buf.try(&.data_ptr)
+            mn_len = mn_buf ? mn_buf.byte_length : 0_i64
+            mn_off = mn_bm ? mn_bm.bit_offset.to_i64 : 0_i64
+            full_words.times do |w|
+              base = w << 6
+              word = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, base.to_i64)
+              next if word == 0_u64
+              if word == UInt64::MAX
+                AlignedLibC.memcpy((out_ptr + out_i).as(Void*), (src_ptr + base).as(Void*), (64_i64 * sizeof(T).to_i64).to_u64)
+                out_i += 64
+              elsif use_branchless && out_i < safe_branchless_limit
+                out_i = filter_word_branchless(out_ptr, src_ptr, base, out_i, word)
+              else
+                while word != 0_u64
+                  tz = word.trailing_zeros_count
+                  out_ptr[out_i] = src_ptr[base + tz]
+                  out_i += 1
+                  word &= word - 1_u64
+                end
+              end
+            end
+            if rem > 0
+              base = full_words << 6
+              word = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, base.to_i64) &
+                     ((1_u64 << rem) - 1_u64)
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out_ptr[out_i] = src_ptr[base + tz]
+                out_i += 1
+                word &= word - 1_u64
+              end
+            end
+          end
+
+          return PrimitiveArray(T).new(out_buf, out_len, nil, array.data_type)
+        rescue ex
+          out_buf.release
+          raise ex
+        end
+      end
+
+      # Nullable source primitive array: direct word-wise value + validity filtering
+      out_words_count = ValidityBitmap.words_for_bits(out_len)
+      valid_buf : AlignedBuffer? = nil
+      out_valid : ValidityBitmap? = nil
       begin
-        take(array, sel, pool)
-      ensure
-        sel.release
+        valid_buf = AlignedBuffer.allocate(out_words_count.to_i64 * 8_i64, pool: pool, zero: true)
+        valid_words = valid_buf.as_ptr(UInt64)
+        sv_buf = src_valid.buffer
+        sv_ptr = sv_buf.data_ptr
+        sv_len = sv_buf.byte_length
+        sv_off = src_valid.bit_offset.to_i64
+        aligned_sv = sv_off == 0_i64 && sv_len >= full_words.to_i64 * 8_i64 && (sv_ptr.address & 7_u64) == 0_u64
+        sv_words = aligned_sv ? sv_buf.as_ptr(UInt64) : Pointer(UInt64).null
+
+        mv_ptr = mv_buf.data_ptr
+        mv_len = mv_buf.byte_length
+        mv_off = mv_bm.bit_offset.to_i64
+        mn_ptr = mn_buf.try(&.data_ptr)
+        mn_len = mn_buf ? mn_buf.byte_length : 0_i64
+        mn_off = mn_bm ? mn_bm.bit_offset.to_i64 : 0_i64
+        mv_w = aligned_mask ? mv_buf.as_ptr(UInt64) : Pointer(UInt64).null
+        mn_w = (aligned_mask && mn_buf) ? mn_buf.as_ptr(UInt64) : Pointer(UInt64).null
+
+        out_i = 0
+        ov_word = 0_u64
+        ov_bit = 0
+        ov_idx = 0
+        all_valid_acc = UInt64::MAX
+
+        full_words.times do |w|
+          word = if aligned_mask
+                   mn_w.null? ? mv_w[w] : (mv_w[w] & mn_w[w])
+                 else
+                   mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, w.to_i64 << 6)
+                 end
+          next if word == 0_u64
+          base = w << 6
+          sv_w = aligned_sv ? sv_words[w] : ValidityBitmap.read_word_at(sv_ptr, sv_len, sv_off + base.to_i64)
+
+          while word != 0_u64
+            tz = word.trailing_zeros_count
+            out_ptr[out_i] = src_ptr[base + tz]
+            ov_word |= (((sv_w >> tz) & 1_u64) << ov_bit)
+            out_i += 1
+            ov_bit += 1
+            if ov_bit == 64
+              valid_words[ov_idx] = ov_word
+              all_valid_acc &= ov_word
+              ov_idx += 1
+              ov_word = 0_u64
+              ov_bit = 0
+            end
+            word &= word - 1_u64
+          end
+        end
+
+        if rem > 0
+          base = full_words << 6
+          word = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, base.to_i64) &
+                 ((1_u64 << rem) - 1_u64)
+          if word != 0_u64
+            sv_w = ValidityBitmap.read_word_at(sv_ptr, sv_len, sv_off + base.to_i64)
+            while word != 0_u64
+              tz = word.trailing_zeros_count
+              out_ptr[out_i] = src_ptr[base + tz]
+              ov_word |= (((sv_w >> tz) & 1_u64) << ov_bit)
+              out_i += 1
+              ov_bit += 1
+              if ov_bit == 64
+                valid_words[ov_idx] = ov_word
+                all_valid_acc &= ov_word
+                ov_idx += 1
+                ov_word = 0_u64
+                ov_bit = 0
+              end
+              word &= word - 1_u64
+            end
+          end
+        end
+
+        if ov_bit > 0
+          valid_words[ov_idx] = ov_word
+          tail_mask = (1_u64 << ov_bit) - 1_u64
+          all_valid_acc &= (ov_word | ~tail_mask)
+        end
+
+        if all_valid_acc == UInt64::MAX
+          valid_buf.release
+          valid_buf = nil
+        else
+          vb_buf = valid_buf
+          valid_buf = nil
+          out_valid = ValidityBitmap.new(vb_buf, 0, out_len)
+        end
+        PrimitiveArray(T).new(out_buf, out_len, out_valid, array.data_type)
+      rescue ex
+        out_valid.try(&.release)
+        valid_buf.try(&.release)
+        out_buf.release
+        raise ex
+      end
+    end
+
+    private def filter_utf8_view(
+      array : Utf8ViewArray,
+      mask : BooleanArray,
+      pool : MemoryPool,
+    ) : Utf8ViewArray
+      out_views, out_valid, data_bufs, out_len = filter_views_core(array, mask, pool)
+      begin
+        Utf8ViewArray.new(out_views, data_bufs, out_len, out_valid)
+      rescue ex
+        data_bufs.each(&.release)
+        out_valid.try(&.release)
+        out_views.release
+        raise ex
+      end
+    end
+
+    private def filter_binary_view(
+      array : BinaryViewArray,
+      mask : BooleanArray,
+      pool : MemoryPool,
+    ) : BinaryViewArray
+      out_views, out_valid, data_bufs, out_len = filter_views_core(array, mask, pool)
+      begin
+        BinaryViewArray.new(out_views, data_bufs, out_len, out_valid)
+      rescue ex
+        data_bufs.each(&.release)
+        out_valid.try(&.release)
+        out_views.release
+        raise ex
+      end
+    end
+
+    private def filter_views_core(
+      array : Utf8ViewArray | BinaryViewArray,
+      mask : BooleanArray,
+      pool : MemoryPool,
+    ) : {AlignedBuffer, ValidityBitmap?, Array(AlignedBuffer), Int32}
+      len = array.length
+      out_len = count_filter_mask(mask)
+      if out_len == 0
+        return {AlignedBuffer.allocate(0_i64, pool: pool, zero: false), nil, [] of AlignedBuffer, 0}
+      end
+
+      src_bufs = array.data_buffers
+      nbufs = src_bufs.size
+      out_views = AlignedBuffer.allocate(out_len.to_i64 * sizeof(StringView).to_i64, pool: pool, zero: false)
+      out_ptr = out_views.as_ptr(StringView)
+      out128 = out_views.as_ptr(UInt128)
+      src_ptr = array.views_ptr
+      src128 = array.views.as_ptr(UInt128)
+      full_words = len >> 6
+      rem = len & 63
+
+      mv_bm = mask.values
+      mv_buf = mv_bm.buffer
+      mn_bm = mask.validity
+      mn_buf = mn_bm.try(&.buffer)
+      aligned_mask = mv_bm.bit_offset == 0 && (mn_bm.nil? || mn_bm.bit_offset == 0) &&
+                     mv_buf.byte_length >= full_words.to_i64 * 8_i64 &&
+                     (mn_buf.nil? || mn_buf.byte_length >= full_words.to_i64 * 8_i64) &&
+                     (mv_buf.data_ptr.address & 7_u64) == 0_u64 &&
+                     (mn_buf.nil? || (mn_buf.data_ptr.address & 7_u64) == 0_u64)
+      mv_ptr = mv_buf.data_ptr
+      mv_len = mv_buf.byte_length
+      mv_off = mv_bm.bit_offset.to_i64
+      mn_ptr = mn_buf.try(&.data_ptr)
+      mn_len = mn_buf ? mn_buf.byte_length : 0_i64
+      mn_off = mn_bm ? mn_bm.bit_offset.to_i64 : 0_i64
+      mv_w = aligned_mask ? mv_buf.as_ptr(UInt64) : Pointer(UInt64).null
+      mn_w = (aligned_mask && mn_buf) ? mn_buf.as_ptr(UInt64) : Pointer(UInt64).null
+
+      out_valid : ValidityBitmap? = nil
+      data_bufs : Array(AlignedBuffer)? = nil
+
+      begin
+        if (src_valid = array.validity).nil? || array.null_count == 0
+          out_i = 0
+          use_branchless = out_len.to_i64 * 4_i64 >= len.to_i64
+          safe_branchless_limit = out_len - 64
+
+          # Pass 1: Pure 128-bit view filtering (4-way branchless when dense, CTZ when sparse)
+          full_words.times do |w|
+            word = if aligned_mask
+                     mn_w.null? ? mv_w[w] : (mv_w[w] & mn_w[w])
+                   else
+                     mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, w.to_i64 << 6)
+                   end
+            next if word == 0_u64
+            base = w << 6
+            if word == UInt64::MAX
+              AlignedLibC.memcpy((out128 + out_i).as(Void*), (src128 + base).as(Void*), (64_i64 * sizeof(UInt128).to_i64).to_u64)
+              out_i += 64
+            elsif use_branchless && out_i < safe_branchless_limit
+              out_i = filter_word_branchless(out128, src128, base, out_i, word)
+            else
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out128[out_i] = src128[base + tz]
+                out_i += 1
+                word &= word - 1_u64
+              end
+            end
+          end
+          if rem > 0
+            base = full_words << 6
+            word = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, base.to_i64) & ((1_u64 << rem) - 1_u64)
+            while word != 0_u64
+              tz = word.trailing_zeros_count
+              out128[out_i] = src128[base + tz]
+              out_i += 1
+              word &= word - 1_u64
+            end
+          end
+
+          return {out_views, nil, [] of AlignedBuffer, out_len} if nbufs == 0
+
+          # Branchless scan of surviving views for live outline bytes & buffer usage
+          nbufs_u32 = nbufs.to_u32
+          live_outline_bytes = 0_i64
+          bad_bi = 0_u32
+          if nbufs <= 64
+            used_mask = 0_u64
+            i = 0
+            while i < out_len
+              v = out_ptr[i]
+              is_out = v.length > StringView::INLINE_MAX_LEN
+              bi = is_out ? v.buffer_index.to_u32! : 0_u32
+              bad_bi |= (bi >= nbufs_u32) ? 1_u32 : 0_u32
+              used_mask |= (is_out ? 1_u64 : 0_u64) << (bi & 63_u32)
+              live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+              i += 1
+            end
+            if bad_bi != 0_u32
+              out_len.times do |j|
+                v = out_ptr[j]
+                if v.length > StringView::INLINE_MAX_LEN && v.buffer_index.to_u32! >= nbufs_u32
+                  raise IndexOutOfBoundsError.new("StringView buffer_index #{v.buffer_index} out of bounds for #{nbufs} data buffers")
+                end
+              end
+            end
+            data_bufs = finalize_view_data_buffers_with_mask(out_views, nil, out_len, src_bufs, used_mask, live_outline_bytes, pool)
+            return {out_views, nil, data_bufs, out_len}
+          else
+            used = Array(Bool).new(nbufs + 1, false)
+            used_ptr = used.to_unsafe
+            i = 0
+            while i < out_len
+              v = out_ptr[i]
+              is_out = v.length > StringView::INLINE_MAX_LEN
+              bi = is_out ? v.buffer_index.to_u32! : 0_u32
+              in_range = bi < nbufs_u32
+              bad_bi |= in_range ? 0_u32 : 1_u32
+              used_ptr[(is_out && in_range) ? bi : nbufs_u32] = true
+              live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
+              i += 1
+            end
+            if bad_bi != 0_u32
+              out_len.times do |j|
+                v = out_ptr[j]
+                if v.length > StringView::INLINE_MAX_LEN && v.buffer_index.to_u32! >= nbufs_u32
+                  raise IndexOutOfBoundsError.new("StringView buffer_index #{v.buffer_index} out of bounds for #{nbufs} data buffers")
+                end
+              end
+            end
+            data_bufs = finalize_view_data_buffers_with_used(out_views, nil, out_len, src_bufs, used, live_outline_bytes, pool)
+            return {out_views, nil, data_bufs, out_len}
+          end
+        end
+
+        # Nullable views filter
+        out_words_count = ValidityBitmap.words_for_bits(out_len)
+        valid_buf = AlignedBuffer.allocate(out_words_count.to_i64 * 8_i64, pool: pool, zero: true)
+        used = nbufs > 0 ? Array(Bool).new(nbufs, false) : nil
+        used_ptr = used ? used.to_unsafe : Pointer(Bool).null
+        nbufs_u32 = nbufs.to_u32
+        live_outline_bytes = 0_i64
+        begin
+          valid_words = valid_buf.as_ptr(UInt64)
+          sv_buf = src_valid.buffer
+          sv_ptr = sv_buf.data_ptr
+          sv_len = sv_buf.byte_length
+          sv_off = src_valid.bit_offset.to_i64
+          out_i = 0
+          ov_word = 0_u64
+          ov_bit = 0
+          ov_idx = 0
+          all_valid_acc = UInt64::MAX
+
+          full_words.times do |w|
+            word = if aligned_mask
+                     mn_w.null? ? mv_w[w] : (mv_w[w] & mn_w[w])
+                   else
+                     mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, w.to_i64 << 6)
+                   end
+            next if word == 0_u64
+            base = w << 6
+            sv_w = ValidityBitmap.read_word_at(sv_ptr, sv_len, sv_off + base.to_i64)
+            while word != 0_u64
+              tz = word.trailing_zeros_count
+              if ((sv_w >> tz) & 1_u64) != 0_u64
+                v = src_ptr[base + tz]
+                out_ptr[out_i] = v
+                ov_word |= (1_u64 << ov_bit)
+                if v.length > StringView::INLINE_MAX_LEN
+                  bi = v.buffer_index
+                  if bi.to_u32! >= nbufs_u32
+                    raise IndexOutOfBoundsError.new("StringView buffer_index #{bi} out of bounds for #{nbufs} data buffers")
+                  end
+                  used_ptr[bi] = true
+                  live_outline_bytes += v.length.to_i64
+                end
+              else
+                out_ptr[out_i] = StringView.new
+              end
+              out_i += 1
+              ov_bit += 1
+              if ov_bit == 64
+                valid_words[ov_idx] = ov_word
+                all_valid_acc &= ov_word
+                ov_idx += 1
+                ov_word = 0_u64
+                ov_bit = 0
+              end
+              word &= word - 1_u64
+            end
+          end
+
+          if rem > 0
+            base = full_words << 6
+            word = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, base.to_i64) & ((1_u64 << rem) - 1_u64)
+            if word != 0_u64
+              sv_w = ValidityBitmap.read_word_at(sv_ptr, sv_len, sv_off + base.to_i64)
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                if ((sv_w >> tz) & 1_u64) != 0_u64
+                  v = src_ptr[base + tz]
+                  out_ptr[out_i] = v
+                  ov_word |= (1_u64 << ov_bit)
+                  if v.length > StringView::INLINE_MAX_LEN
+                    bi = v.buffer_index
+                    if bi.to_u32! >= nbufs_u32
+                      raise IndexOutOfBoundsError.new("StringView buffer_index #{bi} out of bounds for #{nbufs} data buffers")
+                    end
+                    used_ptr[bi] = true
+                    live_outline_bytes += v.length.to_i64
+                  end
+                else
+                  out_ptr[out_i] = StringView.new
+                end
+                out_i += 1
+                ov_bit += 1
+                if ov_bit == 64
+                  valid_words[ov_idx] = ov_word
+                  all_valid_acc &= ov_word
+                  ov_idx += 1
+                  ov_word = 0_u64
+                  ov_bit = 0
+                end
+                word &= word - 1_u64
+              end
+            end
+          end
+
+          if ov_bit > 0
+            valid_words[ov_idx] = ov_word
+            tail_mask = (1_u64 << ov_bit) - 1_u64
+            all_valid_acc &= (ov_word | ~tail_mask)
+          end
+
+          if all_valid_acc == UInt64::MAX
+            valid_buf.release
+          else
+            out_valid = ValidityBitmap.new(valid_buf, 0, out_len)
+          end
+        rescue ex
+          valid_buf.release if out_valid.nil?
+          raise ex
+        end
+
+        data_bufs = if u = used
+                      finalize_view_data_buffers_with_used(out_views, out_valid, out_len, src_bufs, u, live_outline_bytes, pool)
+                    else
+                      [] of AlignedBuffer
+                    end
+        {out_views, out_valid, data_bufs, out_len}
+      rescue ex
+        data_bufs.try(&.each(&.release))
+        out_valid.try(&.release)
+        out_views.release
+        raise ex
       end
     end
 
