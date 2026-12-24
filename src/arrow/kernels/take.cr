@@ -1,6 +1,20 @@
 require "arrow-array"
 
 module Arrow
+  # Vectorized selection, gather (`take` / `take_nullable`), filtering,
+  # conditional `zip` / `if_then_else`, compaction, and concatenation kernels
+  # operating on off-GC `Arrow::ColumnArray`s and `Arrow::RecordBatch`es.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # vals = Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool)
+  # sel = Arrow::SelectionVector.from_indices([2_u32, 0_u32], pool: pool)
+  # gathered = Arrow::Kernels.take(vals, sel, pool: pool).as(Arrow::Int64Array)
+  # gathered.to_a # => [30_i64, 10_i64]
+  # gathered.release
+  # sel.release
+  # vals.release
+  # ```
   module Kernels
     extend self
 
@@ -43,6 +57,7 @@ module Arrow
       end
     end
 
+    # Gathers elements from a `PrimitiveArray(T)` at the row indices in `sel`.
     def take_primitive(
       array : PrimitiveArray(T),
       sel : SelectionVector,
@@ -174,6 +189,7 @@ module Arrow
       end
     end
 
+    # Gathers bits and validity from a `BooleanArray` at the row indices in `sel`.
     def take_boolean(
       array : BooleanArray,
       sel : SelectionVector,
@@ -285,6 +301,8 @@ module Arrow
       end
     end
 
+    # Gathers views from a `Utf8ViewArray` at the row indices in `sel`,
+    # retaining or compacting referenced out-of-line data buffers.
     def take_utf8_view(
       array : Utf8ViewArray,
       sel : SelectionVector,
@@ -302,6 +320,8 @@ module Arrow
       end
     end
 
+    # Gathers views from a `BinaryViewArray` at the row indices in `sel`,
+    # retaining or compacting referenced out-of-line data buffers.
     def take_binary_view(
       array : BinaryViewArray,
       sel : SelectionVector,
@@ -319,6 +339,7 @@ module Arrow
       end
     end
 
+    # Gathers elements from a `Decimal128Array` at the row indices in `sel`.
     def take_decimal128(
       array : Decimal128Array,
       sel : SelectionVector,
@@ -364,6 +385,7 @@ module Arrow
       end
     end
 
+    # Gathers elements from an `IntervalArray` at the row indices in `sel`.
     def take_interval(
       array : IntervalArray,
       sel : SelectionVector,
@@ -446,6 +468,8 @@ module Arrow
       end
     end
 
+    # Gathers keys from a `DictionaryArray` at the row indices in `sel`,
+    # retaining the shared dictionary values array zero-copy.
     def take_dictionary(
       array : DictionaryArray,
       sel : SelectionVector,
@@ -1325,6 +1349,8 @@ module Arrow
       end
     end
 
+    # Gathers list rows from a `ListArray` at the row indices in `sel`,
+    # rebuilding compacted offsets and child values.
     def take_list(
       array : ListArray,
       sel : SelectionVector,
@@ -1364,6 +1390,8 @@ module Arrow
       end
     end
 
+    # Gathers map rows from a `MapArray` at the row indices in `sel`,
+    # rebuilding compacted offsets and key/value struct entries.
     def take_map(
       array : MapArray,
       sel : SelectionVector,
@@ -1403,6 +1431,7 @@ module Arrow
       end
     end
 
+    # Gathers rows from a `StructArray` and all of its child columns at `sel`.
     def take_struct(
       array : StructArray,
       sel : SelectionVector,
@@ -1638,6 +1667,7 @@ module Arrow
       zip(mask, truthy, falsy, pool)
     end
 
+    # Materializes an O(1)-memory `ConstantArray` into a dense flat `ColumnArray`.
     def materialize_constant(
       array : ConstantArray,
       pool : MemoryPool = MemoryPool.default,
