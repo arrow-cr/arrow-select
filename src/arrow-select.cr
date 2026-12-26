@@ -1,3 +1,5 @@
 require "arrow-array"
 require "./arrow/kernels/take"
+require "./arrow/kernels/dictionary_unifier"
 require "./arrow/kernels/concat"
+require "./arrow/kernels/interleave"

@@ -8,6 +8,9 @@ Apache Arrow selection, gather (`take` / `take_nullable`), filtering (`filter` /
 - **Filtering & Batch Compaction (`Kernels.filter`, `Kernels.filter_batch`, `Kernels.compact`):** Materializes rows selected by a `BooleanArray` mask or compacts a filtered `RecordBatch` carrying a `SelectionVector` into a dense batch.
 - **Conditional Selection (`Kernels.zip` / `Kernels.if_then_else`):** Vectorized ternary selection combining a `BooleanArray` mask with two same-type `ColumnArray`s (including `ConstantArray` and `NullColumnArray` support).
 - **Concatenation (`Kernels.concat_arrays`, `Kernels.concat_batches`, `ListArray.from_arrays`):** Concatenates same-type arrays or `RecordBatch`es (preserving changelog `ops` and deduplicating/compacting `Utf8View`/`BinaryView` data buffers).
+- **Gather From Several Arrays (`Kernels.interleave`):** Picks `{array, row}` pairs from any number of same-type arrays, in time proportional to the rows picked.
+- **Every Arrow Type:** All of these kernels take every column type, including `Float16`, decimals of all widths, `FixedSizeBinary`, `FixedSizeList`, `ListView`, unions, and run-end encoded columns, at any nesting depth. Nested values are copied stretch by stretch. A row that must be null in a union (which has no nulls of its own) becomes a null of its first nullable member. Run ends that no longer fit their type raise `OverflowError`.
+- **Dictionary Merging (`Arrow::DictionaryUnifier`):** `concat_arrays`, `zip` and `interleave` of dictionary columns merge equal values, so that the result holds each once. Equal dictionaries, or ones that extend another, are recognised without rewriting keys.
 - **Constant Materialization (`Kernels.materialize_constant`):** Expands an O(1)-memory `ConstantArray` into a dense flat array.
 
 ## Installation
@@ -51,6 +54,7 @@ pool.trim_cache
 crystal tool format --check src spec
 crystal spec
 crystal spec -Dexecution_context
+crystal spec --release -Darrow_gc_stress # finds buffers used after they were garbage-collected
 ```
 
 ## License

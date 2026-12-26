@@ -1,5 +1,6 @@
 require "arrow-array"
 require "./take"
+require "./dictionary_unifier"
 
 module Arrow
   module Kernels
@@ -14,8 +15,10 @@ module Arrow
     ) : ColumnArray
       raise ArgumentError.new("Cannot concat empty array list") if arrays.empty?
       return arrays[0].retain if arrays.size == 1
+      arrays.each(&.ensure_readable)
 
       if arrays.any?(&.is_a?(ConstantArray))
+        sum_lengths_checked(arrays)
         materialized = Array(ColumnArray).new(arrays.size)
         begin
           arrays.each do |a|
@@ -37,6 +40,8 @@ module Arrow
       when UInt16Array     then concat_primitives(arrays, UInt16, pool)
       when UInt32Array     then concat_primitives(arrays, UInt32, pool)
       when UInt64Array     then concat_primitives(arrays, UInt64, pool)
+      when Float16Array    then concat_primitives(arrays, Float16, pool)
+      when Int256Array     then concat_primitives(arrays, Int256, pool)
       when Float32Array    then concat_primitives(arrays, Float32, pool)
       when Float64Array    then concat_primitives(arrays, Float64, pool)
       when BooleanArray    then concat_booleans(arrays, pool)
@@ -51,25 +56,33 @@ module Arrow
           end
         end
         NullColumnArray.new(sum_lengths_checked(arrays))
-      when ListArray       then concat_lists(arrays, pool)
       when StructArray     then concat_structs(arrays, pool)
-      when MapArray        then concat_maps(arrays, pool)
       when DictionaryArray then concat_dictionaries(arrays, pool)
       else
-        raise UnsupportedError.new("concat_arrays not supported for #{first.class}")
+        sum_lengths_checked(arrays)
+        RowRanges.collect(pool, arrays.size) do |ranges|
+          arrays.each_with_index { |array, i| ranges.add(i, 0, array.length) }
+          gather_ranges(arrays, ranges, pool)
+        end
       end
     end
 
     # Concatenates a non-empty list of `RecordBatch`es into one dense `RecordBatch`.
     # Any filtered batch is compacted first so output has `selection == nil`.
+    #
+    # The result has *schema*, whose types the batches must have, also when there is
+    # only one of them. Columns beyond those of *schema* are left out.
     def concat_batches(
       batches : Array(RecordBatch),
       schema : Schema,
       pool : MemoryPool = MemoryPool.default,
     ) : RecordBatch
       raise ArgumentError.new("Cannot concat empty batch list") if batches.empty?
-      if batches.size == 1
+      if batches.size == 1 && schema.equals_with_metadata?(batches[0].schema)
         return compact(batches[0], pool)
+      end
+      if narrow = batches.find { |batch| batch.schema.size < schema.size }
+        raise SchemaError.new("Cannot concat a batch of #{narrow.schema.size} columns to a schema of #{schema.size} fields")
       end
 
       any_filtered = batches.any?(&.filtered?)
@@ -184,6 +197,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(arrays)
     end
 
     private def concat_booleans(
@@ -274,6 +289,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(arrays)
     end
 
     @[AlwaysInline]
@@ -357,6 +374,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(arrays)
     end
 
     private def concat_intervals(
@@ -409,6 +428,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(arrays)
     end
 
     private def concat_utf8_views(
@@ -577,6 +598,10 @@ module Arrow
               end
             end
           elsif remap.empty?
+            # A view into a buffer would refer to one of another array from here on.
+            if stray = (0...len).find { |i| src_ptr[i].length > StringView::INLINE_MAX_LEN }
+              raise IndexOutOfBoundsError.new("StringView buffer_index #{src_ptr[stray].buffer_index} out of bounds for 0 data buffers")
+            end
             AlignedLibC.memcpy(dst_chunk.as(Void*), src_ptr.as(Void*), (len.to_i64 * sizeof(StringView).to_i64).to_u64)
           else
             # Detect contiguous constant shift (remap[bi] == bi + shift) for branchless remap
@@ -590,61 +615,28 @@ module Arrow
             end
 
             bad_bi = 0_u32
-            if contiguous && shift == 0
-              if use_mask
-                i = 0
-                while i < len
-                  v = src_ptr[i]
-                  dst_chunk[i] = v
-                  is_out = v.length > StringView::INLINE_MAX_LEN
-                  bi = is_out ? v.buffer_index.to_u32! : 0_u32
-                  bad_bi |= (bi >= chunk_nbufs_u32) ? 1_u32 : 0_u32
-                  used_mask |= (is_out ? 1_u64 : 0_u64) << (bi & 63_u32)
-                  live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
-                  i += 1
+            if contiguous
+              start = 0
+              while start < len
+                count = Math.min(256, len - start)
+                live, lowest, highest = copy_shifted_views(src_ptr + start, dst_chunk + start, count, shift)
+                live_outline_bytes += live
+                if lowest <= highest && highest >= chunk_nbufs_u32
+                  bad_bi = 1_u32
+                  break
                 end
-              else
-                i = 0
-                while i < len
-                  v = src_ptr[i]
-                  dst_chunk[i] = v
-                  is_out = v.length > StringView::INLINE_MAX_LEN
-                  bi = is_out ? v.buffer_index.to_u32! : 0_u32
-                  in_range = bi < chunk_nbufs_u32
-                  bad_bi |= in_range ? 0_u32 : 1_u32
-                  used_ptr[(is_out && in_range) ? bi : nbufs_u32] = true
-                  live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
-                  i += 1
+                if lowest < highest
+                  # Several buffers in one block: mark each of them.
+                  count.times do |j|
+                    v = dst_chunk[start + j]
+                    next unless v.length > StringView::INLINE_MAX_LEN
+                    use_mask ? (used_mask |= 1_u64 << v.buffer_index) : (used_ptr[v.buffer_index] = true)
+                  end
+                elsif lowest == highest
+                  mapped = lowest.to_i32! + shift
+                  use_mask ? (used_mask |= 1_u64 << mapped) : (used_ptr[mapped] = true)
                 end
-              end
-            elsif contiguous
-              if use_mask
-                i = 0
-                while i < len
-                  v = src_ptr[i]
-                  is_out = v.length > StringView::INLINE_MAX_LEN
-                  bi = is_out ? v.buffer_index.to_u32! : 0_u32
-                  bad_bi |= (bi >= chunk_nbufs_u32) ? 1_u32 : 0_u32
-                  mapped = v.word_a &+ (is_out ? shift : 0)
-                  dst_chunk[i] = StringView.new(v.length, v.prefix, mapped, v.word_b)
-                  used_mask |= (is_out ? 1_u64 : 0_u64) << ((bi &+ shift.to_u32!) & 63_u32)
-                  live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
-                  i += 1
-                end
-              else
-                i = 0
-                while i < len
-                  v = src_ptr[i]
-                  is_out = v.length > StringView::INLINE_MAX_LEN
-                  bi = is_out ? v.buffer_index.to_u32! : 0_u32
-                  in_range = bi < chunk_nbufs_u32
-                  bad_bi |= in_range ? 0_u32 : 1_u32
-                  mapped = v.word_a &+ (is_out ? shift : 0)
-                  dst_chunk[i] = StringView.new(v.length, v.prefix, mapped, v.word_b)
-                  used_ptr[(is_out && in_range) ? mapped.to_u32! : nbufs_u32] = true
-                  live_outline_bytes += is_out ? v.length.to_i64 : 0_i64
-                  i += 1
-                end
+                start += count
               end
             else
               remap_ptr = remap.to_unsafe
@@ -703,174 +695,43 @@ module Arrow
         out_views.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(arrays, out_views)
     end
 
-    private def concat_lists(
-      arrays : Array(ColumnArray),
-      pool : MemoryPool,
-    ) : ListArray
-      dt = arrays[0].data_type
-      arrays.each do |raw|
-        unless raw.is_a?(ListArray) && raw.data_type == dt
-          raise TypeError.new("concat_arrays type mismatch: expected #{dt}, got #{raw.data_type}")
-        end
+    # Copies up to a few hundred views, adding *shift* to the buffer index of those
+    # that are not inline. Returns the length of their texts and the range of their
+    # old buffer indices. Free of branches, so that it is vectorized.
+    private def copy_shifted_views(
+      source : Pointer(StringView),
+      target : Pointer(StringView),
+      count : Int32,
+      shift : Int32,
+    ) : {Int64, UInt32, UInt32}
+      src = source.as(Pointer(Int32))
+      dst = target.as(Pointer(Int32))
+      live = 0_i64
+      lowest = UInt32::MAX
+      highest = 0_u32
+      i = 0
+      while i < count
+        length = src[4 &* i]
+        prefix = src[4 &* i &+ 1]
+        index = src[4 &* i &+ 2]
+        offset = src[4 &* i &+ 3]
+        outline = length > StringView::INLINE_MAX_LEN ? -1 : 0
+        dst[4 &* i] = length
+        dst[4 &* i &+ 1] = prefix
+        dst[4 &* i &+ 2] = index &+ (shift & outline)
+        dst[4 &* i &+ 3] = offset
+        live &+= length & outline
+        low = (index | ~outline).to_u32!
+        high = (index & outline).to_u32!
+        lowest = low if low < lowest
+        highest = high if high > highest
+        i &+= 1
       end
-
-      total_len = sum_lengths_checked(arrays)
-      builder = ListArrayBuilder.new(total_len, pool: pool)
-      val_slices = [] of ColumnArray
-      begin
-        arrays.each do |raw|
-          arr = raw.as(ListArray)
-          len = arr.length
-          next if len == 0
-          off_ptr = arr.offsets_ptr
-          first_off = off_ptr[0]
-          last_off = off_ptr[len]
-          has_nonempty_null = false
-
-          len.times do |i|
-            s = off_ptr[i]
-            e = off_ptr[i + 1]
-            if arr.null?(i)
-              builder.append_null
-              has_nonempty_null = true if e > s
-            else
-              builder.append_list(e - s)
-            end
-          end
-
-          if !has_nonempty_null
-            if last_off > first_off
-              val_slices << arr.values.slice(first_off, last_off - first_off)
-            end
-          else
-            # Gather contiguous valid child runs so null rows with non-empty spans
-            # never desync offsets of subsequent valid rows.
-            run_start = -1
-            run_end = -1
-            len.times do |i|
-              next if arr.null?(i)
-              s = off_ptr[i]
-              e = off_ptr[i + 1]
-              next if e == s
-              if run_start == -1
-                run_start = s
-                run_end = e
-              elsif s == run_end
-                run_end = e
-              else
-                val_slices << arr.values.slice(run_start, run_end - run_start)
-                run_start = s
-                run_end = e
-              end
-            end
-            if run_start != -1 && run_end > run_start
-              val_slices << arr.values.slice(run_start, run_end - run_start)
-            end
-          end
-        end
-
-        values = if val_slices.empty?
-                   arrays[0].as(ListArray).values.slice(0, 0)
-                 else
-                   concat_arrays(val_slices, pool)
-                 end
-        begin
-          builder.finish(values, dt)
-        rescue ex
-          values.release
-          raise ex
-        end
-      rescue ex
-        builder.release
-        raise ex
-      ensure
-        val_slices.each(&.release)
-      end
-    end
-
-    private def concat_maps(
-      arrays : Array(ColumnArray),
-      pool : MemoryPool,
-    ) : MapArray
-      dt = arrays[0].data_type
-      arrays.each do |raw|
-        unless raw.is_a?(MapArray) && raw.data_type == dt
-          raise TypeError.new("concat_arrays type mismatch: expected #{dt}, got #{raw.data_type}")
-        end
-      end
-
-      total_len = sum_lengths_checked(arrays)
-      builder = MapArrayBuilder.new(total_len, pool: pool)
-      entry_slices = [] of ColumnArray
-      begin
-        arrays.each do |raw|
-          arr = raw.as(MapArray)
-          len = arr.length
-          next if len == 0
-          off_ptr = arr.offsets_ptr
-          first_off = off_ptr[0]
-          last_off = off_ptr[len]
-          has_nonempty_null = false
-
-          len.times do |i|
-            s = off_ptr[i]
-            e = off_ptr[i + 1]
-            if arr.null?(i)
-              builder.append_null
-              has_nonempty_null = true if e > s
-            else
-              builder.append_map(e - s)
-            end
-          end
-
-          if !has_nonempty_null
-            if last_off > first_off
-              entry_slices << arr.entries.slice(first_off, last_off - first_off)
-            end
-          else
-            run_start = -1
-            run_end = -1
-            len.times do |i|
-              next if arr.null?(i)
-              s = off_ptr[i]
-              e = off_ptr[i + 1]
-              next if e == s
-              if run_start == -1
-                run_start = s
-                run_end = e
-              elsif s == run_end
-                run_end = e
-              else
-                entry_slices << arr.entries.slice(run_start, run_end - run_start)
-                run_start = s
-                run_end = e
-              end
-            end
-            if run_start != -1 && run_end > run_start
-              entry_slices << arr.entries.slice(run_start, run_end - run_start)
-            end
-          end
-        end
-
-        entries = if entry_slices.empty?
-                    arrays[0].as(MapArray).entries.slice(0, 0)
-                  else
-                    concat_arrays(entry_slices, pool).as(StructArray)
-                  end
-        begin
-          builder.finish(entries, dt)
-        rescue ex
-          entries.release
-          raise ex
-        end
-      rescue ex
-        builder.release
-        raise ex
-      ensure
-        entry_slices.each(&.release)
-      end
+      {live, lowest, highest}
     end
 
     private def concat_structs(
@@ -917,6 +778,40 @@ module Arrow
       end
     end
 
+    # Returns `true` if `a` and `b` are views of the exact same dictionary memory
+    # (cheap identity check, no value comparison).
+    private def same_dictionary_values?(a : ColumnArray, b : ColumnArray) : Bool
+      return true if a.same?(b)
+      return false unless a.length == b.length && a.data_type == b.data_type
+      return false unless same_validity?(a.validity, b.validity)
+
+      case {a, b}
+      when {Utf8ViewArray, Utf8ViewArray}, {BinaryViewArray, BinaryViewArray}
+        same_view_storage?(a, b)
+      when {PrimitiveArray, PrimitiveArray}             then same_region?(a.values, b.values)
+      when {Decimal128Array, Decimal128Array}           then same_region?(a.values, b.values)
+      when {IntervalArray, IntervalArray}               then same_region?(a.values, b.values)
+      when {FixedSizeBinaryArray, FixedSizeBinaryArray} then same_region?(a.values, b.values)
+      else                                                   false
+      end
+    end
+
+    private def same_view_storage?(a : Utf8ViewArray | BinaryViewArray, b : Utf8ViewArray | BinaryViewArray) : Bool
+      a_bufs = a.data_buffers
+      b_bufs = b.data_buffers
+      same_region?(a.views, b.views) && a_bufs.size == b_bufs.size &&
+        a_bufs.each_with_index.all? { |buf, i| same_region?(buf, b_bufs[i]) }
+    end
+
+    private def same_validity?(a : ValidityBitmap?, b : ValidityBitmap?) : Bool
+      return a.nil? && b.nil? if a.nil? || b.nil?
+      a.bit_offset == b.bit_offset && same_region?(a.buffer, b.buffer)
+    end
+
+    private def same_region?(a : AlignedBuffer, b : AlignedBuffer) : Bool
+      a.allocation.same?(b.allocation) && a.byte_offset == b.byte_offset && a.byte_length == b.byte_length
+    end
+
     private def concat_dictionaries(
       arrays : Array(ColumnArray),
       pool : MemoryPool,
@@ -930,74 +825,114 @@ module Arrow
       end
 
       total_len = sum_lengths_checked(arrays)
-      val_chunks = arrays.map { |a| a.as(DictionaryArray).values }
-      merged_vals = concat_arrays(val_chunks, pool)
+      dicts = arrays.map(&.as(DictionaryArray))
+      merged_vals, translations = unify_dictionaries(dicts, pool)
 
       keys_buf : AlignedBuffer? = nil
-      keys_arr : Int32Array? = nil
       vb : ValidityBitmapBuilder? = nil
       out_valid : ValidityBitmap? = nil
 
       begin
-        keys_buf = AlignedBuffer.allocate(total_len.to_i64 * sizeof(Int32).to_i64, pool: pool, zero: true)
-        has_nulls = arrays.any? { |a| !a.validity.nil? && a.null_count > 0 }
+        keys_buf = AlignedBuffer.allocate(total_len.to_i64 * sizeof(Int32).to_i64, pool: pool, zero: false)
+        has_nulls = dicts.any? { |a| !a.validity.nil? && a.null_count > 0 }
         vb = ValidityBitmapBuilder.new(total_len, pool: pool) if has_nulls
 
-        out_kptr = keys_buf.as_ptr(Int32)
-        row_off = 0
-        dict_off = 0_i64
-        arrays.each do |raw|
-          arr = raw.as(DictionaryArray)
-          len = arr.length
-          src_kptr = arr.keys.values_ptr
-          av = arr.validity
-          dict_off_i32 = dict_off.to_i32
-
-          if av
-            len.times do |i|
-              if av.valid?(i)
-                out_kptr[row_off + i] = src_kptr[i] + dict_off_i32
-              else
-                out_kptr[row_off + i] = 0_i32
-              end
-            end
-          else
-            len.times do |i|
-              out_kptr[row_off + i] = src_kptr[i] + dict_off_i32
-            end
-          end
-
+        target = keys_buf.as_ptr(Int32)
+        dicts.each_with_index do |arr, i|
+          copy_dictionary_keys(arr, translations[i], target)
+          target += arr.length
           if v_builder = vb
-            if av
+            if av = arr.validity
               v_builder.append_bitmap(av)
             else
-              v_builder.append_valid_run(len)
+              v_builder.append_valid_run(arr.length)
             end
-          end
-
-          row_off += len
-          dict_off += arr.values.length.to_i64
-          if dict_off > Int32::MAX
-            raise OverflowError.new("DictionaryArray concatenated dictionary size #{dict_off} exceeds Int32::MAX")
           end
         end
 
         out_valid = vb.try(&.finish)
-        kb = keys_buf
-        keys_buf = nil
-        keys_arr = Int32Array.new(kb, total_len, nil)
-        DictionaryArray.new(keys_arr, merged_vals, out_valid, dt)
+        DictionaryArray.new(Int32Array.new(keys_buf, total_len, nil), merged_vals, out_valid, dt)
       rescue ex
         out_valid.try(&.release)
         vb.try(&.release)
-        if ka = keys_arr
-          ka.release
-        else
-          keys_buf.try(&.release)
-        end
+        keys_buf.try(&.release)
         merged_vals.release
         raise ex
       end
+    end
+
+    # One dictionary for all *dicts*, and the new index of each old key (`nil` where
+    # the keys stay as they are).
+    private def unify_dictionaries(
+      dicts : Array(DictionaryArray),
+      pool : MemoryPool,
+    ) : {ColumnArray, Array(Slice(Int32)?)}
+      first = dicts[0].values
+      translations = Array(Slice(Int32)?).new(dicts.size)
+      # Batches of one stream usually share a single dictionary: keep it as is.
+      if dicts.all? { |d| same_dictionary_values?(first, d.values) }
+        dicts.each { translations << nil }
+        return {first.retain, translations}
+      end
+
+      unifier = DictionaryUnifier.new
+      dicts.each do |d|
+        # Hash the values in use rather than a dictionary much larger than the column.
+        few_rows = d.length < d.values.length // 4
+        translations << (few_rows ? unifier.add(d.values, d.keys, d.validity) : unifier.add(d.values))
+      end
+      {unifier.finish(pool), translations}
+    end
+
+    # Writes the keys of *array* to *target*, translated to a merged dictionary. Null
+    # rows get key 0; any other key outside of the dictionary raises.
+    private def copy_dictionary_keys(array : DictionaryArray, translation : Slice(Int32)?, target : Pointer(Int32)) : Nil
+      len = array.length
+      source = array.keys.values_ptr
+      size = array.values.length.to_u32
+      validity = array.validity
+      validity = nil if validity && validity.null_count == 0
+
+      if validity
+        largest = 0_u32
+        any_valid = false
+        len.times do |i|
+          valid = validity.valid?(i)
+          key = valid ? source[i] : 0
+          any_valid |= valid
+          largest = Math.max(largest, key.to_u32!)
+          target[i] = key
+        end
+        in_range = !any_valid || largest < size
+      else
+        largest = 0_u32
+        i = 0
+        while i < len
+          key = source[i]
+          largest = key.to_u32! if key.to_u32! > largest
+          target[i] = key
+          i &+= 1
+        end
+        in_range = len == 0 || largest < size
+      end
+
+      unless in_range
+        len.times do |row|
+          next if validity && validity.null?(row)
+          next if source[row].to_u32! < size
+          raise IndexOutOfBoundsError.new("Dictionary key #{source[row]} at row #{row} out of bounds for dictionary size #{size}")
+        end
+      end
+      return unless translation
+
+      map = translation.to_unsafe
+      if validity
+        len.times { |row| target[row] = map[target[row]] if validity.valid?(row) }
+      else
+        len.times { |row| target[row] = map[target[row]] }
+      end
+    ensure
+      Arrow.keep_alive(array)
     end
   end
 end

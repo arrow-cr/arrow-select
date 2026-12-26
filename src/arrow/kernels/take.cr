@@ -1,4 +1,5 @@
 require "arrow-array"
+require "./gather"
 
 module Arrow
   # Vectorized selection, gather (`take` / `take_nullable`), filtering,
@@ -35,6 +36,8 @@ module Arrow
       when UInt16Array     then take_primitive(array, sel, pool)
       when UInt32Array     then take_primitive(array, sel, pool)
       when UInt64Array     then take_primitive(array, sel, pool)
+      when Float16Array    then take_primitive(array, sel, pool)
+      when Int256Array     then take_primitive(array, sel, pool)
       when Float32Array    then take_primitive(array, sel, pool)
       when Float64Array    then take_primitive(array, sel, pool)
       when BooleanArray    then take_boolean(array, sel, pool)
@@ -52,9 +55,126 @@ module Arrow
       when ConstantArray
         validate_selection!(sel, array.length)
         ConstantArray.new(array.value.retain, sel.length)
+      when FixedSizeBinaryArray then take_fixed_size_binary(array, sel, pool)
       else
-        raise UnsupportedError.new("take not supported for #{array.class}")
+        array.ensure_readable
+        validate_selection!(sel, array.length)
+        taken = case array
+                when FixedSizeListArray then take_short_lists(array, sel, pool)
+                when ListViewArray      then take_list_views(array, sel, pool)
+                end
+        taken || RowRanges.of(sel, pool) { |ranges| copy_ranges([array] of ColumnArray, ranges, pool) }
       end
+    end
+
+    # Lists of up to this many elements are gathered element by element, unless the
+    # elements have a fixed width.
+    private SHORT_LIST = 8
+
+    # Widest list, in bytes, copied as a single value.
+    private WIDEST_BLOCK = 1 << 16
+
+    # Gathers lists without going through ranges, or returns nil if ranges suit them better.
+    private def take_short_lists(array : FixedSizeListArray, sel : SelectionVector, pool : MemoryPool) : ColumnArray?
+      child = array.values
+      size = array.list_size
+      total = sel.length.to_i64 * size
+      raise OverflowError.new("#{total} list elements exceed Int32::MAX") if total > Int32::MAX
+      return if size == 0
+      child.ensure_readable
+
+      Handles.collect do |handles|
+        case child
+        when PrimitiveArray, Decimal128Array, IntervalArray, FixedSizeBinaryArray
+          source, width = fixed_values(child)
+          next if width.to_i64 * size > WIDEST_BLOCK
+          values = handles.add(take_bytes(source, width * size, sel, pool))
+          child_validity = handles.add(take_list_validity(child, size, sel, pool))
+          elements = fixed_array(child, values, total.to_i32, child_validity)
+        else
+          next if size > SHORT_LIST
+          repeated = repeat_selection(sel, size, pool)
+          begin
+            elements = take(child, repeated, pool)
+          ensure
+            repeated.release
+          end
+          handles.add(elements)
+        end
+        FixedSizeListArray.new(elements, size, sel.length, handles.add(take_validity(array, sel, pool)), array.data_type)
+      end
+    end
+
+    # The elements of the lists of `size` elements in `sel`.
+    private def repeat_selection(sel : SelectionVector, size : Int32, pool : MemoryPool) : SelectionVector
+      length = sel.length
+      buffer = AlignedBuffer.allocate(length.to_i64 * size * sizeof(UInt32), pool: pool)
+      target = buffer.as_ptr(UInt32)
+      indices = sel.indices_ptr
+      length.times do |i|
+        first = indices[i] &* size
+        size.times { |k| target[k] = first &+ k }
+        target += size
+      end
+      SelectionVector.new(buffer, length * size)
+    ensure
+      Arrow.keep_alive(sel)
+    end
+
+    # The validity of the elements of the lists in `sel`, or nil if none is null.
+    private def take_list_validity(child : ColumnArray, size : Int32, sel : SelectionVector, pool : MemoryPool) : ValidityBitmap?
+      return unless child.null_count > 0 && (validity = child.validity)
+      total = sel.length * size
+      buffer = AlignedBuffer.allocate(ValidityBitmap.words_for_bits(total).to_i64 * 8, pool: pool)
+      bits = BitGatherer.new(buffer)
+      indices = sel.indices_ptr
+      sel.length.times { |i| bits.copy(validity, indices[i].to_i32! &* size, size) }
+      bits.finish
+      return ValidityBitmap.new(buffer, 0, total) if bits.any_unset?
+      buffer.release
+      nil
+    ensure
+      Arrow.keep_alive(sel)
+    end
+
+    # Gathers list views that go on using the elements where they are. Returns nil if too few
+    # of the elements would be in use, or if a view lies outside of them.
+    private def take_list_views(array : ListViewArray, sel : SelectionVector, pool : MemoryPool) : ColumnArray?
+      length = sel.length
+      indices = sel.indices_ptr
+      from = array.offsets_ptr
+      counts = array.sizes_ptr
+      child_length = array.values.length.to_i64
+      nulls = array.null_count == 0 ? nil : array.validity
+
+      Handles.collect do |handles|
+        offsets = handles.add(AlignedBuffer.allocate(length.to_i64 * sizeof(Int32), pool: pool, zero: false))
+        sizes = handles.add(AlignedBuffer.allocate(length.to_i64 * sizeof(Int32), pool: pool, zero: false))
+        offsets_ptr = offsets.as_ptr(Int32)
+        sizes_ptr = sizes.as_ptr(Int32)
+        live = 0_i64
+        outside = 0_i64
+        i = 0
+        while i < length
+          row = indices[i]
+          offset = from[row]
+          count = counts[row]
+          offset = count = 0 if nulls && nulls.null?(row.to_i32!)
+          offsets_ptr[i] = offset
+          sizes_ptr[i] = count
+          live &+= count
+          # Negative if any of the three is.
+          outside |= offset.to_i64 | count | (child_length &- offset &- count)
+          i &+= 1
+        end
+        if outside < 0 || live < (child_length + 3) // 4
+          handles.release
+          next
+        end
+        ListViewArray.new(offsets, sizes, handles.add(array.values.retain), length, handles.add(take_validity(array, sel, pool)), array.data_type)
+      end
+    ensure
+      Arrow.keep_alive(sel, array)
     end
 
     # Gathers elements from a `PrimitiveArray(T)` at the row indices in `sel`.
@@ -63,6 +183,7 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : PrimitiveArray(T) forall T
+      array.ensure_readable
       validate_selection!(sel, array.length)
       out_len = sel.length
       out_buf = AlignedBuffer.allocate(out_len.to_i64 * sizeof(T).to_i64, pool: pool, zero: false)
@@ -187,6 +308,8 @@ module Arrow
           raise ex
         end
       end
+    ensure
+      Arrow.keep_alive(sel, array)
     end
 
     # Gathers bits and validity from a `BooleanArray` at the row indices in `sel`.
@@ -195,6 +318,7 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : BooleanArray
+      array.ensure_readable
       validate_selection!(sel, array.length)
       out_len = sel.length
       words = ValidityBitmap.words_for_bits(out_len)
@@ -299,6 +423,8 @@ module Arrow
           raise ex
         end
       end
+    ensure
+      Arrow.keep_alive(sel)
     end
 
     # Gathers views from a `Utf8ViewArray` at the row indices in `sel`,
@@ -308,6 +434,7 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : Utf8ViewArray
+      array.ensure_readable
       validate_selection!(sel, array.length)
       out_views, out_valid, data_bufs = take_views_with_buffers(array, sel, pool)
       begin
@@ -327,6 +454,7 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : BinaryViewArray
+      array.ensure_readable
       validate_selection!(sel, array.length)
       out_views, out_valid, data_bufs = take_views_with_buffers(array, sel, pool)
       begin
@@ -345,44 +473,14 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : Decimal128Array
+      array.ensure_readable
       validate_selection!(sel, array.length)
-      out_len = sel.length
-      out_buf = AlignedBuffer.allocate(out_len.to_i64 * Decimal128Array::BYTE_WIDTH, pool: pool, zero: false)
-      out_ptr = out_buf.as_ptr(Int128)
-      src_ptr = array.values_ptr
-      sel_ptr = sel.indices_ptr
-      out_valid : ValidityBitmap? = nil
-
-      if src_valid = array.validity
-        vb = ValidityBitmapBuilder.new(out_len, pool: pool)
-        begin
-          out_len.times do |i|
-            idx = sel_ptr[i].to_i32
-            if src_valid.valid?(idx)
-              out_ptr[i] = src_ptr[idx]
-              vb.append(true)
-            else
-              out_ptr[i] = 0_i128
-              vb.append(false)
-            end
-          end
-          out_valid = vb.finish
-          Decimal128Array.new(out_buf, out_len, out_valid, array.data_type)
-        rescue ex
-          out_valid.try(&.release)
-          vb.release
-          out_buf.release
-          raise ex
-        end
-      else
-        begin
-          out_len.times { |i| out_ptr[i] = src_ptr[sel_ptr[i]] }
-          Decimal128Array.new(out_buf, out_len, nil, array.data_type)
-        rescue ex
-          out_buf.release
-          raise ex
-        end
+      Handles.collect do |handles|
+        values = handles.add(take_bytes(array.values.data_ptr, Decimal128Array::BYTE_WIDTH, sel, pool))
+        Decimal128Array.new(values, sel.length, handles.add(take_validity(array, sel, pool)), array.data_type)
       end
+    ensure
+      Arrow.keep_alive(array)
     end
 
     # Gathers elements from an `IntervalArray` at the row indices in `sel`.
@@ -391,81 +489,82 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : IntervalArray
+      array.ensure_readable
       validate_selection!(sel, array.length)
-      out_len = sel.length
-      bw = array.byte_width.to_i64
-      out_buf = AlignedBuffer.allocate(out_len.to_i64 * bw, pool: pool, zero: true)
-      sel_ptr = sel.indices_ptr
-      src_valid = array.validity
-      vb : ValidityBitmapBuilder? = nil
-      out_valid : ValidityBitmap? = nil
-
-      begin
-        if src_valid
-          vb = ValidityBitmapBuilder.new(out_len, pool: pool)
-          case array.unit
-          when .year_month?
-            op = out_buf.as_ptr(Int32)
-            sp = array.year_month_ptr
-            out_len.times do |i|
-              idx = sel_ptr[i].to_i32
-              if src_valid.valid?(idx)
-                op[i] = sp[idx]
-                vb.append(true)
-              else
-                vb.append(false)
-              end
-            end
-          when .day_time?
-            op = out_buf.as_ptr(Int64)
-            sp = array.day_time_i64_ptr
-            out_len.times do |i|
-              idx = sel_ptr[i].to_i32
-              if src_valid.valid?(idx)
-                op[i] = sp[idx]
-                vb.append(true)
-              else
-                vb.append(false)
-              end
-            end
-          when .month_day_nano?
-            op = out_buf.as_ptr(IntervalMonthDayNano)
-            sp = array.month_day_nano_ptr
-            out_len.times do |i|
-              idx = sel_ptr[i].to_i32
-              if src_valid.valid?(idx)
-                op[i] = sp[idx]
-                vb.append(true)
-              else
-                vb.append(false)
-              end
-            end
-          end
-          out_valid = vb.finish
-        else
-          case array.unit
-          when .year_month?
-            op = out_buf.as_ptr(Int32)
-            sp = array.year_month_ptr
-            out_len.times { |i| op[i] = sp[sel_ptr[i]] }
-          when .day_time?
-            op = out_buf.as_ptr(Int64)
-            sp = array.day_time_i64_ptr
-            out_len.times { |i| op[i] = sp[sel_ptr[i]] }
-          when .month_day_nano?
-            op = out_buf.as_ptr(IntervalMonthDayNano)
-            sp = array.month_day_nano_ptr
-            out_len.times { |i| op[i] = sp[sel_ptr[i]] }
-          end
-        end
-
-        IntervalArray.new(out_buf, out_len, out_valid, array.data_type)
-      rescue ex
-        out_valid.try(&.release)
-        vb.try(&.release)
-        out_buf.release
-        raise ex
+      Handles.collect do |handles|
+        values = handles.add(take_bytes(array.values.data_ptr, array.byte_width.to_i32, sel, pool))
+        IntervalArray.new(values, sel.length, handles.add(take_validity(array, sel, pool)), array.data_type)
       end
+    ensure
+      Arrow.keep_alive(array)
+    end
+
+    # Gathers values from a `FixedSizeBinaryArray` at the row indices in `sel`.
+    def take_fixed_size_binary(
+      array : FixedSizeBinaryArray,
+      sel : SelectionVector,
+      pool : MemoryPool = MemoryPool.default,
+    ) : FixedSizeBinaryArray
+      array.ensure_readable
+      validate_selection!(sel, array.length)
+      Handles.collect do |handles|
+        values = handles.add(take_bytes(array.values_ptr, array.byte_width, sel, pool))
+        FixedSizeBinaryArray.new(values, sel.length, handles.add(take_validity(array, sel, pool)), array.data_type)
+      end
+    ensure
+      Arrow.keep_alive(array)
+    end
+
+    # The values of the rows in `sel`, `width` bytes each.
+    private def take_bytes(values : Pointer(UInt8), width : Int32, sel : SelectionVector, pool : MemoryPool) : AlignedBuffer
+      length = sel.length
+      indices = sel.indices_ptr
+      result = AlignedBuffer.allocate(length.to_i64 * width, pool: pool)
+      {% begin %}
+      case width
+      {% for size in [1, 2, 4, 8, 16, 32] %}
+      when {{size}}
+        source = values.as(Pointer(StaticArray(UInt8, {{size}})))
+        target = result.as_ptr(StaticArray(UInt8, {{size}}))
+        length.times { |i| target[i] = source[indices[i]] }
+      {% end %}
+      else
+        to = result.data_ptr
+        length.times { |i| (to + i.to_i64 &* width).copy_from(values + indices[i].to_i64 &* width, width) }
+      end
+      {% end %}
+      result
+    ensure
+      Arrow.keep_alive(sel)
+    end
+
+    # The validity of the rows in `sel`, or nil if none is null.
+    private def take_validity(array : ColumnArray, sel : SelectionVector, pool : MemoryPool) : ValidityBitmap?
+      return nil unless (validity = array.validity) && validity.null_count > 0
+      length = sel.length
+      indices = sel.indices_ptr
+      buffer = AlignedBuffer.allocate(ValidityBitmap.words_for_bits(length).to_i64 * 8, pool: pool)
+      words = buffer.as_ptr(UInt64)
+      bits = validity.buffer.data_ptr
+      offset = validity.bit_offset.to_i64
+      any_null = false
+      row = 0
+      while row < length
+        count = Math.min(length &- row, 64)
+        word = 0_u64
+        count.times do |bit|
+          position = offset &+ indices[row &+ bit]
+          word |= ((bits[position >> 3] >> (position & 7)) & 1).to_u64 << bit
+        end
+        words[row >> 6] = word
+        any_null ||= word != UInt64::MAX >> (64 &- count)
+        row &+= count
+      end
+      return ValidityBitmap.new(buffer, 0, length) if any_null
+      buffer.release
+      nil
+    ensure
+      Arrow.keep_alive(sel, array)
     end
 
     # Gathers keys from a `DictionaryArray` at the row indices in `sel`,
@@ -475,6 +574,7 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : DictionaryArray
+      array.ensure_readable
       validate_selection!(sel, array.length)
       out_len = sel.length
       sel_ptr = sel.indices_ptr
@@ -497,6 +597,8 @@ module Arrow
         new_keys.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(sel)
     end
 
     # Gathers elements using signed indices where `-1` (any negative index) produces SQL `NULL`
@@ -506,6 +608,7 @@ module Arrow
       indices : Array(Int32),
       pool : MemoryPool = MemoryPool.default,
     ) : ColumnArray
+      array.ensure_readable
       case array
       when Int8Array       then take_nullable_primitive(array, indices, pool)
       when Int16Array      then take_nullable_primitive(array, indices, pool)
@@ -515,6 +618,8 @@ module Arrow
       when UInt16Array     then take_nullable_primitive(array, indices, pool)
       when UInt32Array     then take_nullable_primitive(array, indices, pool)
       when UInt64Array     then take_nullable_primitive(array, indices, pool)
+      when Float16Array    then take_nullable_primitive(array, indices, pool)
+      when Int256Array     then take_nullable_primitive(array, indices, pool)
       when Float32Array    then take_nullable_primitive(array, indices, pool)
       when Float64Array    then take_nullable_primitive(array, indices, pool)
       when BooleanArray    then take_nullable_boolean(array, indices, pool)
@@ -526,12 +631,11 @@ module Arrow
         validate_nullable_indices!(indices, array.length)
         NullColumnArray.new(indices.size)
       when ConstantArray   then take_nullable_constant(array, indices, pool)
-      when ListArray       then take_nullable_list(array, indices, pool)
       when StructArray     then take_nullable_struct(array, indices, pool)
-      when MapArray        then take_nullable_map(array, indices, pool)
       when DictionaryArray then take_nullable_dictionary(array, indices, pool)
       else
-        raise UnsupportedError.new("take_nullable not supported for #{array.class}")
+        validate_nullable_indices!(indices, array.length)
+        RowRanges.of(indices, pool) { |ranges| copy_ranges([array] of ColumnArray, ranges, pool) }
       end
     end
 
@@ -565,6 +669,8 @@ module Arrow
           j += 1
         end
       end
+    ensure
+      Arrow.keep_alive(sel)
     end
 
     private def validate_nullable_indices!(indices : Array(Int32), array_len : Int32) : Nil
@@ -580,6 +686,8 @@ module Arrow
         end
         i += 1
       end
+    ensure
+      Arrow.keep_alive(indices)
     end
 
     # Single-pass gather of views + live outline byte / buffer usage tracking.
@@ -809,6 +917,8 @@ module Arrow
         out_views.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(array, sel, out_views)
     end
 
     private def finalize_view_data_buffers_with_mask(
@@ -903,14 +1013,13 @@ module Arrow
       begin
         packed_ptr = packed.data_ptr
         pos = 0_i64
-        src_bufs_ptr = src_bufs.to_unsafe
         if out_valid
           out_len.times do |i|
             next if out_valid.null?(i)
             v = out_ptr[i]
             if v.length > StringView::INLINE_MAX_LEN
-              b = src_bufs_ptr[v.buffer_index]
-              AlignedLibC.memcpy((packed_ptr + pos).as(Void*), (b.data_ptr + v.buffer_offset).as(Void*), v.length.to_u64)
+              bytes = StringView.bytes_at(out_ptr + i, src_bufs)
+              AlignedLibC.memcpy((packed_ptr + pos).as(Void*), bytes.to_unsafe.as(Void*), v.length.to_u64)
               out_ptr[i] = StringView.new(v.length, v.prefix, 0, pos.to_i32)
               pos += v.length.to_i64
             end
@@ -919,8 +1028,8 @@ module Arrow
           out_len.times do |i|
             v = out_ptr[i]
             if v.length > StringView::INLINE_MAX_LEN
-              b = src_bufs_ptr[v.buffer_index]
-              AlignedLibC.memcpy((packed_ptr + pos).as(Void*), (b.data_ptr + v.buffer_offset).as(Void*), v.length.to_u64)
+              bytes = StringView.bytes_at(out_ptr + i, src_bufs)
+              AlignedLibC.memcpy((packed_ptr + pos).as(Void*), bytes.to_unsafe.as(Void*), v.length.to_u64)
               out_ptr[i] = StringView.new(v.length, v.prefix, 0, pos.to_i32)
               pos += v.length.to_i64
             end
@@ -931,6 +1040,8 @@ module Arrow
         packed.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(out_views, packed)
     end
 
     private def remap_used_view_buffers(
@@ -975,6 +1086,8 @@ module Arrow
         retained.each(&.release)
         raise ex
       end
+    ensure
+      Arrow.keep_alive(out_views)
     end
 
     # Analyzes surviving out-of-line views in `out_views` and:
@@ -1023,6 +1136,8 @@ module Arrow
       end
 
       finalize_view_data_buffers_with_used(out_views, out_valid, out_len, src_bufs, used, live_outline_bytes, pool)
+    ensure
+      Arrow.keep_alive(out_views)
     end
 
     private def take_nullable_primitive(
@@ -1063,6 +1178,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(indices, array)
     end
 
     private def take_nullable_boolean(
@@ -1110,6 +1227,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(indices)
     end
 
     private def take_nullable_utf8_view(
@@ -1182,6 +1301,8 @@ module Arrow
         out_views.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(indices, out_views, array)
     end
 
     private def take_nullable_decimal128(
@@ -1221,6 +1342,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(indices, array)
     end
 
     private def take_nullable_interval(
@@ -1296,6 +1419,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(indices, array)
     end
 
     private def take_nullable_constant(
@@ -1347,6 +1472,8 @@ module Arrow
         vb.try(&.release)
         raise ex
       end
+    ensure
+      Arrow.keep_alive(indices)
     end
 
     # Gathers list rows from a `ListArray` at the row indices in `sel`,
@@ -1356,38 +1483,9 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : ListArray
+      array.ensure_readable
       validate_selection!(sel, array.length)
-      out_len = sel.length
-      sel_ptr = sel.indices_ptr
-      child_indices = [] of UInt32
-      builder = ListArrayBuilder.new(out_len, pool: pool)
-      begin
-        out_len.times do |i|
-          idx = sel_ptr[i].to_i32
-          if array.null?(idx)
-            builder.append_null
-          else
-            s, e = array.value_range(idx)
-            builder.append_list(e - s)
-            (s...e).each { |ci| child_indices << ci.to_u32 }
-          end
-        end
-        child_sel = SelectionVector.from_indices(child_indices, pool: pool)
-        begin
-          new_vals = take(array.values, child_sel, pool)
-          begin
-            builder.finish(new_vals, array.data_type)
-          rescue ex
-            new_vals.release
-            raise ex
-          end
-        ensure
-          child_sel.release
-        end
-      rescue ex
-        builder.release
-        raise ex
-      end
+      RowRanges.of(sel, pool) { |ranges| copy_ranges([array] of ColumnArray, ranges, pool).as(ListArray) }
     end
 
     # Gathers map rows from a `MapArray` at the row indices in `sel`,
@@ -1397,38 +1495,9 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : MapArray
+      array.ensure_readable
       validate_selection!(sel, array.length)
-      out_len = sel.length
-      sel_ptr = sel.indices_ptr
-      child_indices = [] of UInt32
-      builder = MapArrayBuilder.new(out_len, pool: pool)
-      begin
-        out_len.times do |i|
-          idx = sel_ptr[i].to_i32
-          if array.null?(idx)
-            builder.append_null
-          else
-            s, e = array.entry_range(idx)
-            builder.append_map(e - s)
-            (s...e).each { |ci| child_indices << ci.to_u32 }
-          end
-        end
-        child_sel = SelectionVector.from_indices(child_indices, pool: pool)
-        begin
-          new_entries = take_struct(array.entries, child_sel, pool)
-          begin
-            builder.finish(new_entries, array.data_type)
-          rescue ex
-            new_entries.release
-            raise ex
-          end
-        ensure
-          child_sel.release
-        end
-      rescue ex
-        builder.release
-        raise ex
-      end
+      RowRanges.of(sel, pool) { |ranges| copy_ranges([array] of ColumnArray, ranges, pool).as(MapArray) }
     end
 
     # Gathers rows from a `StructArray` and all of its child columns at `sel`.
@@ -1437,6 +1506,7 @@ module Arrow
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
     ) : StructArray
+      array.ensure_readable
       validate_selection!(sel, array.length)
       out_len = sel.length
       sel_ptr = sel.indices_ptr
@@ -1457,92 +1527,8 @@ module Arrow
         vb.try(&.release)
         raise ex
       end
-    end
-
-    private def take_nullable_list(
-      array : ListArray,
-      indices : Array(Int32),
-      pool : MemoryPool,
-    ) : ListArray
-      arr_len = array.length
-      out_len = indices.size
-      idx_ptr = indices.to_unsafe
-      child_indices = [] of UInt32
-      builder = ListArrayBuilder.new(out_len, pool: pool)
-      begin
-        out_len.times do |i|
-          idx = idx_ptr[i]
-          if idx < 0
-            builder.append_null
-          elsif idx >= arr_len
-            raise IndexOutOfBoundsError.new("take_nullable index #{idx} out of bounds for array length #{arr_len}")
-          elsif array.null?(idx)
-            builder.append_null
-          else
-            s, e = array.value_range(idx)
-            builder.append_list(e - s)
-            (s...e).each { |ci| child_indices << ci.to_u32 }
-          end
-        end
-        child_sel = SelectionVector.from_indices(child_indices, pool: pool)
-        begin
-          new_vals = take(array.values, child_sel, pool)
-          begin
-            builder.finish(new_vals, array.data_type)
-          rescue ex
-            new_vals.release
-            raise ex
-          end
-        ensure
-          child_sel.release
-        end
-      rescue ex
-        builder.release
-        raise ex
-      end
-    end
-
-    private def take_nullable_map(
-      array : MapArray,
-      indices : Array(Int32),
-      pool : MemoryPool,
-    ) : MapArray
-      arr_len = array.length
-      out_len = indices.size
-      idx_ptr = indices.to_unsafe
-      child_indices = [] of UInt32
-      builder = MapArrayBuilder.new(out_len, pool: pool)
-      begin
-        out_len.times do |i|
-          idx = idx_ptr[i]
-          if idx < 0
-            builder.append_null
-          elsif idx >= arr_len
-            raise IndexOutOfBoundsError.new("take_nullable index #{idx} out of bounds for array length #{arr_len}")
-          elsif array.null?(idx)
-            builder.append_null
-          else
-            s, e = array.entry_range(idx)
-            builder.append_map(e - s)
-            (s...e).each { |ci| child_indices << ci.to_u32 }
-          end
-        end
-        child_sel = SelectionVector.from_indices(child_indices, pool: pool)
-        begin
-          new_entries = take_struct(array.entries, child_sel, pool)
-          begin
-            builder.finish(new_entries, array.data_type)
-          rescue ex
-            new_entries.release
-            raise ex
-          end
-        ensure
-          child_sel.release
-        end
-      rescue ex
-        builder.release
-        raise ex
-      end
+    ensure
+      Arrow.keep_alive(sel)
     end
 
     private def take_nullable_struct(
@@ -1578,6 +1564,8 @@ module Arrow
         vb.try(&.release)
         raise ex
       end
+    ensure
+      Arrow.keep_alive(indices)
     end
 
     # ------------------------------------------------------------------
@@ -1598,6 +1586,8 @@ module Arrow
           "zip length mismatch: mask=#{len}, truthy=#{truthy.length}, falsy=#{falsy.length}"
         )
       end
+
+      {mask, truthy, falsy}.each(&.ensure_readable)
 
       t : ColumnArray = truthy
       f : ColumnArray = falsy
@@ -1620,12 +1610,8 @@ module Arrow
 
       if t.is_a?(NullColumnArray) && f.is_a?(NullColumnArray)
         return NullColumnArray.new(len)
-      elsif t.is_a?(NullColumnArray)
-        indices = Array(Int32).new(len) { |i| (mask.valid?(i) && mask.raw_value(i)) ? -1 : i }
-        return take_nullable(f, indices, pool)
-      elsif f.is_a?(NullColumnArray)
-        indices = Array(Int32).new(len) { |i| (mask.valid?(i) && mask.raw_value(i)) ? i : -1 }
-        return take_nullable(t, indices, pool)
+      elsif t.is_a?(NullColumnArray) || f.is_a?(NullColumnArray)
+        return zip_ranges(mask, t, f, pool)
       end
 
       unless t.data_type == f.data_type
@@ -1641,6 +1627,8 @@ module Arrow
       when {UInt16Array, UInt16Array}         then zip_primitive(mask, t, f, pool)
       when {UInt32Array, UInt32Array}         then zip_primitive(mask, t, f, pool)
       when {UInt64Array, UInt64Array}         then zip_primitive(mask, t, f, pool)
+      when {Float16Array, Float16Array}       then zip_primitive(mask, t, f, pool)
+      when {Int256Array, Int256Array}         then zip_primitive(mask, t, f, pool)
       when {Float32Array, Float32Array}       then zip_primitive(mask, t, f, pool)
       when {Float64Array, Float64Array}       then zip_primitive(mask, t, f, pool)
       when {BooleanArray, BooleanArray}       then zip_boolean(mask, t, f, pool)
@@ -1648,12 +1636,10 @@ module Arrow
       when {BinaryViewArray, BinaryViewArray} then zip_binary_view(mask, t, f, pool)
       when {Decimal128Array, Decimal128Array} then zip_decimal128(mask, t, f, pool)
       when {IntervalArray, IntervalArray}     then zip_interval(mask, t, f, pool)
-      when {ListArray, ListArray}             then zip_list(mask, t, f, pool)
       when {StructArray, StructArray}         then zip_struct(mask, t, f, pool)
-      when {MapArray, MapArray}               then zip_map(mask, t, f, pool)
       when {DictionaryArray, DictionaryArray} then zip_dictionary(mask, t, f, pool)
       else
-        raise UnsupportedError.new("zip not supported for #{t.class} and #{f.class}")
+        zip_ranges(mask, t, f, pool)
       end
     end
 
@@ -1672,11 +1658,26 @@ module Arrow
       array : ConstantArray,
       pool : MemoryPool = MemoryPool.default,
     ) : ColumnArray
-      sel = SelectionVector.from_indices(Array(UInt32).new(array.length, 0_u32), pool: pool)
+      indices = AlignedBuffer.allocate(array.length.to_i64 * sizeof(UInt32), pool: pool, zero: true)
+      sel = SelectionVector.new(indices, array.length)
       begin
         take(array.value, sel, pool)
       ensure
         sel.release
+      end
+    end
+
+    # `zip` by copying the stretches that come from one side. A `NullColumnArray` gives
+    # null rows.
+    private def zip_ranges(mask : BooleanArray, truthy : ColumnArray, falsy : ColumnArray, pool : MemoryPool) : ColumnArray
+      sources = [truthy.as(ColumnArray), falsy.as(ColumnArray)].reject(&.is_a?(NullColumnArray))
+      sides = {truthy.is_a?(NullColumnArray) ? RowRange::NULLS : 0, falsy.is_a?(NullColumnArray) ? RowRange::NULLS : sources.size - 1}
+      RowRanges.collect(pool) do |ranges|
+        mask.length.times do |i|
+          side = mask.valid?(i) && mask.raw_value(i) ? sides[0] : sides[1]
+          side < 0 ? ranges.add_nulls(1) : ranges.add(side, i, 1)
+        end
+        copy_ranges(sources, ranges, pool)
       end
     end
 
@@ -1824,6 +1825,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(mask, truthy, falsy)
     end
 
     private def zip_boolean(
@@ -1941,6 +1944,8 @@ module Arrow
         end
         raise ex
       end
+    ensure
+      Arrow.keep_alive(mask, truthy, falsy)
     end
 
     private def zip_utf8_view(
@@ -1975,6 +1980,28 @@ module Arrow
         out_views.release
         raise ex
       end
+    end
+
+    # Whether one of the views that `selected` picks names a data buffer its array does not have.
+    # The first loop looks at both sides whatever is selected and has neither branches nor an early
+    # exit, so that it is vectorised and costs little; only a hit is looked at bit by bit.
+    @[AlwaysInline]
+    private def stray_views?(truthy : StringView*, falsy : StringView*, count : Int32, selected : UInt64, truthy_buffers : Int32, falsy_buffers : Int32) : Bool
+      any = 0
+      count.times do |bit|
+        any |= stray_view(truthy[bit], truthy_buffers) | stray_view(falsy[bit], falsy_buffers)
+      end
+      return false unless any < 0
+      (0...count).any? do |bit|
+        (selected.bit(bit) == 1 ? stray_view(truthy[bit], truthy_buffers) : stray_view(falsy[bit], falsy_buffers)) < 0
+      end
+    end
+
+    # Negative when *view* is an outline one whose buffer index is not in `0...buffers`.
+    @[AlwaysInline]
+    private def stray_view(view : StringView, buffers : Int32) : Int32
+      index = view.buffer_index
+      (StringView::INLINE_MAX_LEN &- view.length) & (index | (buffers &- 1 &- index))
     end
 
     private def zip_views(
@@ -2018,6 +2045,9 @@ module Arrow
         used = total_nbufs > 0 ? Array(Bool).new(total_nbufs + 1, false) : nil
         used_ptr = used ? used.to_unsafe : Pointer(Bool).null
         live_outline_bytes = 0_i64
+        t_count = t_bufs.size.to_u32
+        f_count = f_bufs.size.to_u32
+        bad = false
 
         if (t_valid.nil? || truthy.null_count == 0) && (f_valid.nil? || falsy.null_count == 0)
           # Zero-null fast path: word-wise mask + branchless view selection & buffer tracking
@@ -2033,6 +2063,8 @@ module Arrow
                 out128[idx] = ((sel_w >> bit) & 1_u64) != 0_u64 ? t128[idx] : f128[idx]
               end
             else
+              bad = stray_views?(t_ptr + base, f_ptr + base, 64, sel_w, t_bufs.size, f_bufs.size)
+              break if bad
               64.times do |bit|
                 idx = base + bit
                 take_t = ((sel_w >> bit) & 1_u64) != 0_u64
@@ -2051,7 +2083,8 @@ module Arrow
           if rem > 0
             base = full_words << 6
             sel_w = mask_select_word(mv_ptr, mv_len, mv_off, mn_ptr, mn_len, mn_off, base.to_i64)
-            rem.times do |bit|
+            bad ||= stray_views?(t_ptr + base, f_ptr + base, rem, sel_w, t_bufs.size, f_bufs.size)
+            (bad ? 0 : rem).times do |bit|
               idx = base + bit
               take_t = ((sel_w >> bit) & 1_u64) != 0_u64
               tv = t_ptr[idx]
@@ -2098,12 +2131,14 @@ module Arrow
                     v = t_ptr[idx]
                     out_ptr[idx] = v
                     if v.length > StringView::INLINE_MAX_LEN
+                      next bad = true if v.buffer_index.to_u32! >= t_count
                       used_ptr[v.buffer_index] = true
                       live_outline_bytes += v.length.to_i64
                     end
                   else
                     v = f_ptr[idx]
                     if v.length > StringView::INLINE_MAX_LEN
+                      next bad = true if v.buffer_index.to_u32! >= f_count
                       bi = v.buffer_index + f_buf_shift
                       out_ptr[idx] = StringView.new(v.length, v.prefix, bi, v.buffer_offset)
                       used_ptr[bi] = true
@@ -2136,12 +2171,14 @@ module Arrow
                     v = t_ptr[idx]
                     out_ptr[idx] = v
                     if v.length > StringView::INLINE_MAX_LEN
+                      next bad = true if v.buffer_index.to_u32! >= t_count
                       used_ptr[v.buffer_index] = true
                       live_outline_bytes += v.length.to_i64
                     end
                   else
                     v = f_ptr[idx]
                     if v.length > StringView::INLINE_MAX_LEN
+                      next bad = true if v.buffer_index.to_u32! >= f_count
                       bi = v.buffer_index + f_buf_shift
                       out_ptr[idx] = StringView.new(v.length, v.prefix, bi, v.buffer_offset)
                       used_ptr[bi] = true
@@ -2167,6 +2204,8 @@ module Arrow
           end
         end
 
+        raise IndexOutOfBoundsError.new("StringView buffer_index out of bounds for #{t_count} and #{f_count} data buffers") if bad
+
         data_bufs = if u = used
                       combined_src = Array(AlignedBuffer).new(total_nbufs)
                       t_bufs.each { |b| combined_src << b }
@@ -2182,6 +2221,8 @@ module Arrow
         out_views.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(mask, out_views, truthy, falsy)
     end
 
     private def zip_decimal128(
@@ -2224,6 +2265,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(truthy, falsy)
     end
 
     private def zip_interval(
@@ -2312,110 +2355,8 @@ module Arrow
         out_buf.release
         raise ex
       end
-    end
-
-    private def zip_list(
-      mask : BooleanArray,
-      truthy : ListArray,
-      falsy : ListArray,
-      pool : MemoryPool,
-    ) : ListArray
-      len = mask.length
-      combined_vals = concat_arrays([truthy.values, falsy.values] of ColumnArray, pool)
-      builder : ListArrayBuilder? = nil
-      begin
-        f_shift = truthy.values.length
-        child_indices = [] of UInt32
-        builder = ListArrayBuilder.new(len, pool: pool)
-        len.times do |i|
-          if mask.valid?(i) && mask.raw_value(i)
-            if truthy.null?(i)
-              builder.append_null
-            else
-              s, e = truthy.value_range(i)
-              builder.append_list(e - s)
-              (s...e).each { |ci| child_indices << ci.to_u32 }
-            end
-          else
-            if falsy.null?(i)
-              builder.append_null
-            else
-              s, e = falsy.value_range(i)
-              builder.append_list(e - s)
-              (s...e).each { |ci| child_indices << (ci + f_shift).to_u32 }
-            end
-          end
-        end
-        child_sel = SelectionVector.from_indices(child_indices, pool: pool)
-        begin
-          new_vals = take(combined_vals, child_sel, pool)
-          begin
-            builder.finish(new_vals, truthy.data_type)
-          rescue ex
-            new_vals.release
-            raise ex
-          end
-        ensure
-          child_sel.release
-        end
-      rescue ex
-        builder.try(&.release)
-        raise ex
-      ensure
-        combined_vals.release
-      end
-    end
-
-    private def zip_map(
-      mask : BooleanArray,
-      truthy : MapArray,
-      falsy : MapArray,
-      pool : MemoryPool,
-    ) : MapArray
-      len = mask.length
-      combined_entries = concat_arrays([truthy.entries, falsy.entries] of ColumnArray, pool).as(StructArray)
-      builder : MapArrayBuilder? = nil
-      begin
-        f_shift = truthy.entries.length
-        child_indices = [] of UInt32
-        builder = MapArrayBuilder.new(len, pool: pool)
-        len.times do |i|
-          if mask.valid?(i) && mask.raw_value(i)
-            if truthy.null?(i)
-              builder.append_null
-            else
-              s, e = truthy.entry_range(i)
-              builder.append_map(e - s)
-              (s...e).each { |ci| child_indices << ci.to_u32 }
-            end
-          else
-            if falsy.null?(i)
-              builder.append_null
-            else
-              s, e = falsy.entry_range(i)
-              builder.append_map(e - s)
-              (s...e).each { |ci| child_indices << (ci + f_shift).to_u32 }
-            end
-          end
-        end
-        child_sel = SelectionVector.from_indices(child_indices, pool: pool)
-        begin
-          new_entries = take_struct(combined_entries, child_sel, pool)
-          begin
-            builder.finish(new_entries, truthy.data_type)
-          rescue ex
-            new_entries.release
-            raise ex
-          end
-        ensure
-          child_sel.release
-        end
-      rescue ex
-        builder.try(&.release)
-        raise ex
-      ensure
-        combined_entries.release
-      end
+    ensure
+      Arrow.keep_alive(truthy, falsy)
     end
 
     private def zip_struct(
@@ -2457,50 +2398,26 @@ module Arrow
       pool : MemoryPool,
     ) : DictionaryArray
       len = mask.length
-      combined_vals = concat_arrays([truthy.values, falsy.values] of ColumnArray, pool)
-      keys_buf : AlignedBuffer? = nil
+      merged_vals, translations = unify_dictionaries([truthy, falsy], pool)
+      sides = [] of Int32Array
       keys_arr : Int32Array? = nil
-      vb : ValidityBitmapBuilder? = nil
-      out_valid : ValidityBitmap? = nil
       begin
-        f_shift = truthy.values.length
-        keys_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(Int32).to_i64, pool: pool, zero: true)
-        vb = ValidityBitmapBuilder.new(len, pool: pool)
-        kptr = keys_buf.as_ptr(Int32)
-        tk = truthy.keys.values_ptr
-        fk = falsy.keys.values_ptr
-        len.times do |i|
-          if mask.valid?(i) && mask.raw_value(i)
-            if truthy.valid?(i)
-              kptr[i] = tk[i]
-              vb.append(true)
-            else
-              vb.append(false)
-            end
-          else
-            if falsy.valid?(i)
-              kptr[i] = fk[i] + f_shift
-              vb.append(true)
-            else
-              vb.append(false)
-            end
+        {truthy, falsy}.each_with_index do |dict, side|
+          keys_buf = AlignedBuffer.allocate(len.to_i64 * sizeof(Int32).to_i64, pool: pool, zero: false)
+          sides << Int32Array.new(keys_buf, len, nil)
+          copy_dictionary_keys(dict, translations[side], keys_buf.as_ptr(Int32))
+          if validity = dict.validity
+            sides[side] = Int32Array.new(keys_buf, len, validity.retain)
           end
         end
-        out_valid = vb.finish
-        kb = keys_buf
-        keys_buf = nil
-        keys_arr = Int32Array.new(kb, len, nil)
-        DictionaryArray.new(keys_arr, combined_vals, out_valid, truthy.data_type)
+        keys_arr = zip_primitive(mask, sides[0], sides[1], pool)
+        DictionaryArray.new(keys_arr, merged_vals, nil, truthy.data_type)
       rescue ex
-        out_valid.try(&.release)
-        vb.try(&.release)
-        if ka = keys_arr
-          ka.release
-        else
-          keys_buf.try(&.release)
-        end
-        combined_vals.release
+        keys_arr.try(&.release)
+        merged_vals.release
         raise ex
+      ensure
+        sides.each(&.release)
       end
     end
 
@@ -2535,6 +2452,8 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : ColumnArray
       raise ArgumentError.new("Filter mask length #{mask.length} != array length #{array.length}") unless array.length == mask.length
+      array.ensure_readable
+      mask.ensure_readable
 
       case array
       when Int8Array       then filter_primitive(array, mask, pool)
@@ -2545,10 +2464,14 @@ module Arrow
       when UInt16Array     then filter_primitive(array, mask, pool)
       when UInt32Array     then filter_primitive(array, mask, pool)
       when UInt64Array     then filter_primitive(array, mask, pool)
+      when Float16Array    then filter_primitive(array, mask, pool)
+      when Int256Array     then filter_primitive(array, mask, pool)
       when Float32Array    then filter_primitive(array, mask, pool)
       when Float64Array    then filter_primitive(array, mask, pool)
       when Utf8ViewArray   then filter_utf8_view(array, mask, pool)
       when BinaryViewArray then filter_binary_view(array, mask, pool)
+      when ListArray, MapArray, UnionArray, RunEndEncodedArray
+        RowRanges.of(mask, pool) { |ranges| copy_ranges([array] of ColumnArray, ranges, pool) }
       else
         sel = SelectionVector.from_boolean_array(mask, pool)
         begin
@@ -2608,6 +2531,8 @@ module Arrow
         end
       end
       total
+    ensure
+      Arrow.keep_alive(mask)
     end
 
     @[AlwaysInline]
@@ -2893,6 +2818,8 @@ module Arrow
         out_buf.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(mask, array)
     end
 
     private def filter_utf8_view(
@@ -3186,6 +3113,8 @@ module Arrow
         out_views.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(mask, array, out_views)
     end
 
     # Filters a `RecordBatch` using late materialization (`SelectionVector`).

@@ -165,6 +165,27 @@ describe "Arrow Select / Take / Concat Kernels" do
     end
   end
 
+  it "gives concatenated batches the requested schema, however many there are" do
+    with_checked_pool do |pool|
+      x = Arrow::Field.new("x", Arrow::DataType.int64)
+      extra = Arrow::Field.new("extra", Arrow::DataType.int64)
+      columns = [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool), Arrow::Int64Array.from_values([3_i64, 4_i64], pool: pool)] of Arrow::ColumnArray
+      batch = Arrow::RecordBatch.new(Arrow::Schema.new([x, extra]), columns)
+      wanted = Arrow::Schema.new([x.with_name("renamed")], {"origin" => "merge"})
+
+      {1, 2}.each do |count|
+        result = K.concat_batches(Array.new(count, batch), wanted, pool)
+        result.schema.equals_with_metadata?(wanted).should be_true
+        result.columns.size.should eq(1)
+        result["renamed"].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64] * count)
+        result.release
+        wide = Arrow::Schema.new([x, extra, x.with_name("missing")])
+        expect_raises(Arrow::SchemaError, /2 columns/) { K.concat_batches(Array.new(count, batch), wide, pool) }
+      end
+      batch.release
+    end
+  end
+
   it "constructs ListArray from per-row ColumnArrays via ListArray.from_arrays" do
     with_checked_pool do |pool|
       a0 = Arrow::Utf8ViewArray.from_values(["alpha", "beta"], pool: pool)
@@ -533,5 +554,132 @@ describe "Arrow Select / Take / Concat Kernels" do
       i64_null.release
       i64_nn.release
     end
+  end
+
+  it "reuses the dictionary instead of duplicating it when concat/zip inputs share it" do
+    with_checked_pool do |pool|
+      first_raw = Arrow::Utf8ViewArray.from_nullable(["aa", nil, "a long dictionary value", "aa"], pool: pool)
+      other_raw = Arrow::Utf8ViewArray.from_values(["zz", "aa", "zz", "zz"], pool: pool)
+      dict = Arrow::DictionaryArray.encode(first_raw, pool: pool)
+      other = Arrow::DictionaryArray.encode(other_raw, pool: pool)
+      strings = ->(a : Arrow::DictionaryArray) { Array(String?).new(a.length) { |i| a.value_string_at?(i) } }
+      size = dict.values.length
+      tail = dict.slice(1, 3).as(Arrow::DictionaryArray)
+
+      shared = K.concat_arrays([dict, tail, dict] of Arrow::ColumnArray, pool).as(Arrow::DictionaryArray)
+      strings.call(shared).should eq(strings.call(dict) + strings.call(tail) + strings.call(dict))
+      shared.values.length.should eq(size)
+
+      mixed = K.concat_arrays([dict, other, dict] of Arrow::ColumnArray, pool).as(Arrow::DictionaryArray)
+      strings.call(mixed).should eq(strings.call(dict) + strings.call(other) + strings.call(dict))
+
+      mask = Arrow::BooleanArray.from_nullable([true, false, nil, true], pool: pool)
+      zipped = K.zip(mask, dict, dict, pool).as(Arrow::DictionaryArray)
+      strings.call(zipped).should eq(strings.call(dict))
+      zipped.values.length.should eq(size)
+
+      [zipped, mask, mixed, shared, tail, other, dict, other_raw, first_raw].each(&.release)
+    end
+  end
+
+  it "merges equal values when concatenating or zipping different dictionaries" do
+    with_checked_pool do |pool|
+      dict = ->(values : Array(String?), keys : Array(Int32?)) do
+        Arrow::DictionaryArray.new(
+          Arrow::Int32Array.from_nullable(keys, pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(values, pool: pool)
+        )
+      end
+      strings = ->(a : Arrow::DictionaryArray) { Array(String?).new(a.length) { |i| a.value_string_at?(i) } }
+      long = "a dictionary value that is not inline"
+      a = dict.call(["x", nil, long, "x"] of String?, [0, 1, 2, 3, nil] of Int32?)
+      b = dict.call([long, "y", "", nil] of String?, [3, 2, 1, 0, nil] of Int32?)
+      equal = dict.call(["x", nil, long, "x"] of String?, [2, nil, 0] of Int32?)
+
+      all = K.concat_arrays([a, b, equal] of Arrow::ColumnArray, pool).as(Arrow::DictionaryArray)
+      strings.call(all).should eq(["x", nil, long, "x", nil, nil, "", "y", long, nil, long, nil, "x"])
+      all.values.length.should eq(6) # the first dictionary, then "y" and ""
+
+      # An equal copy of the dictionary changes neither values nor keys.
+      twice = K.concat_arrays([a, equal] of Arrow::ColumnArray, pool).as(Arrow::DictionaryArray)
+      twice.values.length.should eq(4)
+      twice.keys.to_slice.to_a.should eq([0, 1, 2, 3, 0, 2, 0, 0])
+
+      mask = Arrow::BooleanArray.from_nullable([true, false, nil, false, true], pool: pool)
+      zipped = K.zip(mask, a, b, pool).as(Arrow::DictionaryArray)
+      strings.call(zipped).should eq(["x", "", "y", long, nil])
+      zipped.values.length.should eq(6)
+
+      picked = K.interleave([a, b] of Arrow::ColumnArray, [{1, 2}, {0, 4}, {1, 3}, {0, 2}, {1, 2}], pool).as(Arrow::DictionaryArray)
+      strings.call(picked).should eq(["y", nil, long, long, "y"])
+
+      # Few rows of a large dictionary only bring the values they use.
+      large = dict.call(Array(String?).new(1000) { |i| "v#{i}" }, [999, nil, 5] of Int32?)
+      few = K.concat_arrays([large, b] of Arrow::ColumnArray, pool).as(Arrow::DictionaryArray)
+      strings.call(few).should eq(["v999", nil, "v5"] + strings.call(b))
+      few.values.length.should eq(6)
+
+      [few, large, picked, zipped, mask, twice, all, equal, b, a].each(&.release)
+    end
+  end
+
+  it "keeps values that are equal but not identical apart and merges nested values" do
+    with_checked_pool do |pool|
+      floats = [[0.0, -0.0], [-0.0, Float64::NAN, 0.0]].map do |values|
+        Arrow::DictionaryArray.new(
+          Arrow::Int32Array.from_values((0...values.size).to_a, pool: pool),
+          Arrow::Float64Array.from_values(values, pool: pool)
+        ).as(Arrow::ColumnArray)
+      end
+      all = K.concat_arrays(floats, pool).as(Arrow::DictionaryArray)
+      all.keys.to_slice.to_a.should eq([0, 1, 1, 2, 0])
+
+      lists = [[[1, 2], [] of Int32], [[] of Int32, [1], [1, 2]]].map do |rows|
+        parts = rows.map { |row| Arrow::Int32Array.from_values(row, pool: pool).as(Arrow::ColumnArray?) }
+        list = Arrow::ListArray.from_arrays(pool, parts)
+        parts.each(&.try(&.release))
+        Arrow::DictionaryArray.new(Arrow::Int32Array.from_values((0...rows.size).to_a, pool: pool), list).as(Arrow::ColumnArray)
+      end
+      nested = K.concat_arrays(lists, pool).as(Arrow::DictionaryArray)
+      nested.keys.to_slice.to_a.should eq([0, 1, 1, 2, 0])
+      nested.values.length.should eq(3)
+
+      ([nested, all] + lists + floats).each(&.release)
+    end
+  end
+
+  it "raises for dictionary keys out of range instead of reading another dictionary" do
+    with_checked_pool do |pool|
+      make = ->(keys : Array(Int32), values : Array(String)) do
+        Arrow::DictionaryArray.new(Arrow::Int32Array.from_values(keys, pool: pool), Arrow::Utf8ViewArray.from_values(values, pool: pool))
+      end
+      good = make.call([0], ["b"])
+      [1, -1, Int32::MAX].each do |key|
+        bad = make.call([key], ["a"])
+        expect_raises(Arrow::IndexOutOfBoundsError) { K.concat_arrays([bad, good] of Arrow::ColumnArray, pool) }
+        mask = Arrow::BooleanArray.from_values([true], pool: pool)
+        expect_raises(Arrow::IndexOutOfBoundsError) { K.zip(mask, bad, good, pool) }
+        mask.release
+        bad.release
+      end
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.interleave([good] of Arrow::ColumnArray, [{0, 1}], pool) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.interleave([good] of Arrow::ColumnArray, [{1, 0}], pool) }
+      expect_raises(Arrow::IndexOutOfBoundsError) { K.interleave([good] of Arrow::ColumnArray, [{0, -1}], pool) }
+      good.release
+    end
+  end
+
+  it "refuses more rows than an array can hold before allocating any" do
+    pool = Arrow::MemoryPool.new(limit_bytes: 4096)
+    huge = Arrow::ConstantArray.new(Arrow::Int64Array.from_values([1_i64], pool: pool), Int32::MAX)
+    expect_raises(OverflowError, /exceeds Int32::MAX/) do
+      Arrow::Kernels.concat_arrays([huge, huge] of Arrow::ColumnArray, pool)
+    end
+    nulls = Arrow::NullColumnArray.new(Int32::MAX)
+    expect_raises(OverflowError, /exceeds Int32::MAX/) do
+      Arrow::Kernels.concat_arrays([nulls, nulls] of Arrow::ColumnArray, pool)
+    end
+    huge.release
+    pool.used_bytes.should eq(0)
   end
 end
